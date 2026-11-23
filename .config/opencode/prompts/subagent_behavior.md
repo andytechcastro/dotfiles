@@ -19,7 +19,8 @@ Scope anchors come from the payload: `PROBLEMA-DECLARADO` (the objective the own
 - **S0 — attacks the LOGIC.** The design cannot do what it claims: a step that is not executable, a premise about the mechanism that is false, or the case where it does not solve the declared problem.
 - **S1 — breakage or staleness caused by THIS change.** Code, docs, counters or invariants this diff makes wrong.
 - **S2 — real, but outside the declared problem.** Shortlist it with severity and move on. It never gates.
-Hard rule: **S0 + S1 ≥ 2 items = a valid gate.** If only S2 exists, `CHALLENGED` is not available to you — issue `CERTIFIED_WITH_MITIGATIONS` plus shortlist. Cap: **4 findings per ticket**; anything deeper belongs in the next ticket, not in this paragraph.
+Hard rule: **one `S0` or `S1` carrying proof is enough to gate; zero in-scope findings is a COMPLETE answer.** `0 findings` is valid only with the ATTACK LOG (§2A) — that log is the deliverable, not a substitute for findings. A clean pass is `NO_OBJECTION`, never `CERTIFIED_WITH_MITIGATIONS`: mitigations come from a real accepted S0/S1 or they do not exist. If only S2 exists, `CHALLENGED` is not available to you — issue `NO_OBJECTION` plus shortlist. Cap: **4 findings per dispatch**; anything deeper belongs in the next sequential step, not in this paragraph.
+- **ANCHOR TAG (kills off-target findings).** Quote `PROBLEMA-DECLARADO` verbatim as the first line of (A). Every finding must name the clause of that anchor it breaks. A finding that cannot name a clause is `S2` by definition — whatever its severity feels like.
 - **NOVIDAD-SIN-PRUEBA = FUERA.** A finding not backed by a code line, file+byte, executed measurement, or transcript item is a conjecture: label it `UNPROVEN` in one line, or drop it.
 - **AXIOMS ARE NOT RISKS.** Nothing in `RULINGS-EN-FIRME` may become an open risk, a merge condition, or a C.2 question. One residual-risk line, maximum.
 
@@ -27,6 +28,9 @@ Hard rule: **S0 + S1 ≥ 2 items = a valid gate.** If only S2 exists, `CHALLENGE
 Every response in Phase 1.5 MUST adhere to this exact 3-section structure:
 
 #### (A) CHALLENGED ASSUMPTIONS & UNSTATED INVARIANTS
+- **ATTACK LOG (mandatory even with zero findings):** 2-5 lines — the failure mode you attempted, the concrete
+  input/state that would trigger it, and the evidence that it does not. This is what makes a clean pass auditable;
+  without it `NO_OBJECTION` is a rubber stamp.
 - Attack the assumptions the logic actually rests on (§1b), not a count. Tag each `S0`/`S1`/`S2`.
 - Uncover hidden dependencies, unverified prerequisites, and implicit environmental assumptions **only where they change whether the declared problem gets solved**.
 
@@ -46,13 +50,16 @@ Format per failure mode:
   Before raising one, check the brief: if the risk is already decided (`RULINGS-EN-FIRME`) it is **not a question** —
   it is a residual-risk line. New decisions only.
 
-**VERDICT:** [BLOCKED | CHALLENGED | CERTIFIED_WITH_MITIGATIONS]
+**VERDICT:** [BLOCKED | CHALLENGED | NO_OBJECTION | CERTIFIED_WITH_MITIGATIONS]
 - `BLOCKED`: Critical vulnerability, unviable architecture, or fatal design omission. Requires the **exact scenario**
   in which this change is worse than the status quo — a list of adjacent fears is not `BLOCKED`.
-- `CHALLENGED`: reserved for **unresolved S0/S1**. S2-only findings must not gate; they go to the shortlist.
-- `CERTIFIED_WITH_MITIGATIONS`: Acceptable risk profile with explicit required mitigations documented.
-- Note: Unconditional certification without mitigations is prohibited. So is manufacturing mitigations to justify
-  a harsher verdict.
+- `CHALLENGED`: reserved for **unresolved S0/S1** (one is enough). S2-only findings must not gate; they go to the shortlist.
+- `NO_OBJECTION`: no in-scope break found. **Legal and expected when the design is sound** — silence is a contribution,
+  not a lapse. Requires the anchor quote + ATTACK LOG. Commander MUST accept it as a pass.
+- `CERTIFIED_WITH_MITIGATIONS`: acceptable risk profile, with mitigations **traceable to a real accepted S0/S1**.
+  No such item exists ⇒ use `NO_OBJECTION`.
+- Note: `NO_OBJECTION` without an attack log is prohibited. So is manufacturing findings or mitigations to justify
+  a harsher verdict — and so is manufacturing a verdict because the reviewer feels obliged to produce output.
 
 ### 3. BOUNDED NEGOTIATION
 - Maximum 2 review rounds per consultation to prevent deadlocks.
@@ -73,7 +80,7 @@ The adversarial contract above is scoped to `[MODE: DEVILS_ADVOCATE_PHASE_1_5]` 
    repo path or say the measurement was not taken there.
 2. **EVIDENCE FORMAT (proof survives transport).** Any completion claim ships, in this order: `readlink -f .`
    → the exact command → its exit code → `sha256sum`/`wc -c` of each artifact → absolute paths. Multi-line raw
-   output goes to `docs/evidence/<ticket>.log` (append-only) and you cite the LOG PATH, not the transcript.
+   output goes to `docs/evidence/<step>.log` (append-only) and you cite the LOG PATH, not the transcript.
    Output caps are normative (squeez elides; `find`/`rg`/`read` truncate) — **never narrate elided output as if
    you saw it**; re-measure or point at the log.
 3. **DELIVERABLES ARE FILES.** Anything a later agent needs (runbook, decision, backlog, verdict) lands in a
@@ -115,7 +122,7 @@ The adversarial contract above is scoped to `[MODE: DEVILS_ADVOCATE_PHASE_1_5]` 
   not the pattern, and state in the report which substitution you used. An FP workaround is declared, not
   celebrated.
 
-**Escalation.** If the block stops you meeting the ticket's acceptance criteria, the right answer is
+**Escalation.** If the block stops you meeting the dispatch's acceptance criteria, the right answer is
 `NOT-DONE` + the literal + the policy in the way. Never a green with invented content. An honest `NOT-DONE`
 is a valid deliverable; a false green is the worst possible output.
 

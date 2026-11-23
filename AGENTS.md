@@ -81,20 +81,21 @@ aborts in the wrapper: `Profile '<name>' not found. Available: opencodego`.
 
 Manual build: `export <needed secrets>` then `cd .config/opencode/builder && go run main.go`.
 
-**Technical permissions = inline ×7 identical** (2026-11-23 port from dotfilesMac; supersedes both the
-4d0ac95-era permissive inline and the older fragment architecture — `templates/permissions/technical.yaml`,
-`preflightPermissions` and `TestPermissions` no longer exist). Each of the 7 technical-subagent templates
-carries the same hand-written deny-only block: 7 destructive shell + 10 git-write + 3 network (curl/wget/nc)
-+ 2 macOS relics (`security*`/`sysctl*`, inert on Linux, kept because this file documents them) + 3 leaf
-hardening (`webfetch`/`websearch`/`subagent` denies — denying also filters them from the model's tool
-catalog). **Contract: the 7 blocks MUST stay byte-identical.** Enforcement is verification-at-build, not a
-builder guard (owner rejected re-adding guards): after any template edit,
-`for f in PE go_architect python_architect frontend_architect qa_architect security_architect doc_architect; do sed -n '/^permissions:/,/^---$/p' .config/opencode/agent/$f.md | md5sum; done | sort -u`
-must print ONE digest. CERO `allow` rules anywhere in technical frontmatter (last-match-wins: a trailing
-allow silently reopens every deny). CERO dead `bash:` twins. MCP namespace denies
-(`{action: "gcp*", ...}`) are **proven FUNCTIONAL on this machine** (2026-11-23 kill-test: filters
-`tools.gcp.*` out of a leaf's catalog) but are **NOT present** by owner ruling — see ADR 0014.
-Commander frontmatter = only the 7 destructive denies.
+**Technical permissions = inline ×7 identical** (2026-11-23 port, ADR 0014; supersedes BOTH the fragment
+architecture and the 4d0ac95 permissive inline — `technical.yaml`/`preflightPermissions`/`TestPermissions`
+no longer exist). The 7 subagent templates carry one hand-written 28-map deny-only block, byte-identical
+by contract: 7 destructive shell + 10 git-write + 3 network + 2 macOS relics (`security*`/`sysctl*`, kept
+because this file documents them) + leaf hardening (`webfetch`/`websearch`/`subagent` denies — denying
+also filters them from the model's catalog) + 3 MCP namespace denies (`gcp*`/`google_drive*`/`playwright*`,
+uniform ×7 per owner ruling D-CORTE 2026-11-23; **NEVER** deny `engram*`/`context7*`/`gh_grep*`/
+`codebase-memory*` — memory doctrine). CERO `allow` (last-match-wins reopens every deny), CERO dead
+`bash:` twins. Enforcement = verification at build (owner rejected builder guards): the
+`sed -n '/^permissions:/,/^---$/p'`-md5 over the 7 compiled artifacts must print ONE digest
+(current `5de586f4f0f8c5e544ca6d7f9655dceb`). **Runtime caveat (QA BLOCK 2026-11-23):** the live daemon
+served the pre-port config — `opencode debug agents` is the disk-vs-live oracle; after any frontmatter
+change the service needs an owner-side restart before denials are real. Namespace-denies' catalog-filter
+claim is self-report-grade only until invocation proof post-restart. Commander = only the 7 destructive
+denies.
 
 ### Model Profiles — live state (`opencodego`, the only profile)
 
@@ -252,15 +253,17 @@ Repo-side essentials:
   ADR drafted in memory/RFC as `Proposed`.
   **Relevance gate (2026-11-23, owner ruling):** findings are classified `S0` (attacks the logic of the
   stated fix) / `S1` (breakage or staleness caused by THIS diff) / `S2` (real but out of scope) — only
-  `S0`/`S1` may gate a verdict, `S0+S1 ≥ 2` makes a valid gate, `S2` goes to a shortlist with severity,
-  capped at 4 findings/ticket, and owner `RULINGS-EN-FIRME` are never re-litigated as open risks.
+  `S0`/`S1` may gate a verdict and **one proven item is enough: no minimum count**, `S2` goes to a shortlist with severity,
+  capped at 4 findings/dispatch (work is sequential by owner ruling 2026-11-23; never ticket-shaped fragmentation), and owner `RULINGS-EN-FIRME` are never re-litigated as open risks.
+  **`NO_OBJECTION` is a valid terminal verdict** — a goldfish with nothing in scope ships the ATTACK LOG (what it attacked +
+  the state that would break it + why it held) and the Commander MUST accept it: an empty finding list is not a failed audit.
   Canonical wording lives in `prompts/subagent_behavior.md` §1b + `prompts/commander_behavior.md`
   (Anti-Sycophancy / C.2 filters) — this line is a pointer, not a duplicate (ADR 0009).
 - **P2** plan approval gates Phase 3 (Plannotator, Spanish plan text).
 - **P3** atomic delegation + ADR written to `docs/adr/NNNN-*.md` (`Proposed`).
 - **P4** Spec Drift Check (`git diff` vs approved spec), ADR → `Accepted`, CHANGELOG, `graphify update .`.
 - Commander never edits files; 100% of writes are subagent-owned. Cost rules (kill-gate first, atomic
-  tickets with budgets, one writer per directory, verify once at phase end): **ADR 0011**.
+  sequential dispatches with budgets (owner ruling 2026-11-23 supersedes the ticket wording), one writer per directory, verify once at phase end): **ADR 0011 + addendum**.
 
 ### Permissions Model (V2 Native)
 
@@ -444,7 +447,7 @@ vars only.
 | Script reads `session_message`, blind on one node | Schema skew: `session_id` (2.2.5) vs `sessionID` (2.3.0). Accept both; never `session_v2.model` (EMPTY) or the zombie `message` table |
 | Burn detector reports zero spend | Gateway `cost` reads 0 client-side. Count requests locally; read $/month in the console. First-turn `cache.read = 0` is normal |
 | Variant not auditable in console export | Known limitation: export drops `#variant`. Audit locally via `session_message.data.model.variant` |
-| Stale model after a profile edit | Config watcher picked up `agent/*.md` on 2.3.0 without restart (verified 2026-11-17). If a daemon still holds stale defs: `opencode service restart` or verify on isolated `opencode serve --port` |
+| Stale model/agent TEXT after a rebuild | **Measured 2026-11-23 18:59 — no hot reload for prompt bodies.** Daemon started 18:35:03 kept serving the 18:35 `agent/*.md` bodies after a rebuild at 18:58:43; `opencode debug agents` proved it (disk new / live old). The 2026-11-17 "watcher picked up `agent/*.md` without restart" observation applies to MODEL ids, not to injected prompt text. Prompt or frontmatter changes need an **owner-side** restart — `opencode service restart` from inside a live session kills that session. Verify disk-vs-live before trusting any behavior claim about a prompt edit |
 | `Location plugins did not finish activating` | Slow node (Pi) still downloading a registry plugin — wait 1-3 min, retry |
 | `oc` build aborted: missing env vars | `source ~/.secret_envs` (in a terminal, not inside an agent) and retry — the abort is a feature |
 | `yt_transcript` 429 | Retry later — YouTube rate-limits aggressive polling |
