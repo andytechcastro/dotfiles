@@ -81,15 +81,20 @@ aborts in the wrapper: `Profile '<name>' not found. Available: opencodego`.
 
 Manual build: `export <needed secrets>` then `cd .config/opencode/builder && go run main.go`.
 
-**Technical permissions = one source.** `builder/templates/permissions/technical.yaml` holds the 29
-deny maps for the 7 technical agents; each template frontmatter carries `{file:templates/permissions/technical.yaml}`
-instead of a copy (`main.go` never parses frontmatter YAML, so the include splices and emission stays
-byte-passthrough — verified BYTE-EXACT 15/15). **Contract: the fragment MUST NOT end with a trailing
-newline** — it is spliced verbatim, so a final `\n` becomes a blank line before `---` in all 7 artifacts
-(that is also why the fragment carries no header comment of its own). `preflightPermissions` aborts the
-build — before the first write — on: missing fragment, trailing newline, literal `permissions:` block left
-in a technical template, missing/duplicated directive, or a resolved block ≠ 29 maps. Golden suite:
-`cd builder && go test -run TestPermissions` (sandboxes only, never writes `agent/`).
+**Technical permissions = inline ×7 identical** (2026-11-23 port from dotfilesMac; supersedes both the
+4d0ac95-era permissive inline and the older fragment architecture — `templates/permissions/technical.yaml`,
+`preflightPermissions` and `TestPermissions` no longer exist). Each of the 7 technical-subagent templates
+carries the same hand-written deny-only block: 7 destructive shell + 10 git-write + 3 network (curl/wget/nc)
++ 2 macOS relics (`security*`/`sysctl*`, inert on Linux, kept because this file documents them) + 3 leaf
+hardening (`webfetch`/`websearch`/`subagent` denies — denying also filters them from the model's tool
+catalog). **Contract: the 7 blocks MUST stay byte-identical.** Enforcement is verification-at-build, not a
+builder guard (owner rejected re-adding guards): after any template edit,
+`for f in PE go_architect python_architect frontend_architect qa_architect security_architect doc_architect; do sed -n '/^permissions:/,/^---$/p' .config/opencode/agent/$f.md | md5sum; done | sort -u`
+must print ONE digest. CERO `allow` rules anywhere in technical frontmatter (last-match-wins: a trailing
+allow silently reopens every deny). CERO dead `bash:` twins. MCP namespace denies
+(`{action: "gcp*", ...}`) are **proven FUNCTIONAL on this machine** (2026-11-23 kill-test: filters
+`tools.gcp.*` out of a leaf's catalog) but are **NOT present** by owner ruling — see ADR 0014.
+Commander frontmatter = only the 7 destructive denies.
 
 ### Model Profiles — live state (`opencodego`, the only profile)
 
