@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# graphify-fix — post-install guard for `graphify opencode install` (V1→V2)
+# Version: 0.1.0
+# Lives at: <repo>/.config/opencode/bin/graphify-fix
+# Symlinked from: ~/.local/bin/graphify-fix
+#   ln -sf $HOME/Proyectos/dotfiles/.config/opencode/bin/graphify-fix ~/.local/bin/graphify-fix
+#
+# WHY: the upstream graphify generator emits OpenCode V1 artifacts that V2 rejects:
+#   1. V1 plugin shape: `export const GraphifyPlugin = async ({ directory }) => {...}`
+#      → PluginModule.LoadError (V2 requires `export default { id, setup|effect }`).
+#   2. V1 config field: `"plugin": [".opencode/plugins/graphify.js"]` in opencode.json
+#      → V2 misresolves it as an npm spec → NpmInstallFailedError.
+# Plugins under .opencode/plugins/ are AUTO-DISCOVERED by V2 — the config declaration
+# is unnecessary and causes a double-load.
+#
+# This script repairs both. Idempotent: already-good files are left untouched.
+# Project copies use id "graphify-project" because the global
+# ~/.config/opencode/plugins/graphify.js keeps id "graphify"; duplicate ids group
+# together in the TUI panel and share failure state.
+#
+# Usage:
+#   graphify-fix                 # run from project root
+#   graphify-fix [project-dir]   # explicit project directory
+#
+# NOTE: run this again after every `graphify opencode install` (upstream generator bug).
+
+set -euo pipefail
+
+readonly SCRIPT_VERSION="0.1.0"
+
+# ---- Colors (NO_COLOR honored, non-TTY safe) ----
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  RED=$'\033[0;31m'
+  GREEN=$'\033[0;32m'
+  YELLOW=$'\033[1;33m'
+  BLUE=$'\033[0;34m'
+  BOLD=$'\033[1m'
+  RESET=$'\033[0m'
+else
+  RED='' GREEN='' YELLOW='' BLUE='' BOLD='' RESET=''
+fi
+
+die()  { echo -e "${RED}Error:${RESET} $*" >&2; exit 1; }
+info() { echo -e "${BLUE}ℹ${RESET} $*"; }
+
+# ---- Args ----
+if [[ "${1:-}" == "--version" ]]; then
+  echo "graphify-fix version ${SCRIPT_VERSION}"
+  exit 0
+fi
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "Usage: graphify-fix [project-dir]"
+  echo "  Repairs V1-shape .opencode/plugins/graphify.js and strips the V1 \"plugin\""
+  echo "  config key from opencode.json / .opencode/opencode.json in the given project"
+  echo "  (default: current directory). Idempotent. Run after every 'graphify opencode install'."
+  exit 0
+fi
+
+PROJECT_DIR="${1:-$PWD}"
+[[ -d "$PROJECT_DIR" ]] || die "Project directory not found: ${PROJECT_DIR}"
+PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd)"
+
+PLUGIN_FILE="$PROJECT_DIR/.opencode/plugins/graphify.js"
+
+echo -e "${BOLD}🔧 graphify-fix${RESET} ${BOLD}(${SCRIPT_VERSION})${RESET} — ${PROJECT_DIR}"
+
+# ---- Embedded V2 plugin template (exact content of a known-good project copy) ----
+# Quoted heredoc ('__GRAPHIFY_V2_PLUGIN__') — the template contains backticks and
+# $(...) in comments that MUST NOT be expanded.
+write_v2_plugin() {
+  mkdir -p "$(dirname "$PLUGIN_FILE")"
+  cat > "$PLUGIN_FILE" <<'__GRAPHIFY_V2_PLUGIN__'
+// graphify OpenCode plugin (V2 plugin API) — standalone, no SDK import.
+// Injects a knowledge graph reminder before shell tool calls when the graph exists.
+//
+// NOTE: OpenCode V2 requires `export default { id, setup|effect }`. The old V1
+// shape (`export const GraphifyPlugin = async ({directory}) => ({ "tool.execute.before": ... })`)
+// fails with "Plugin must export a default definition with an id and an effect or setup function".
+// We avoid importing @opencode/plugin here because this project has no node_modules;
+// the plain-object default export satisfies the V2 schema directly.
+//
+// IMPORTANT: keep the reminder string free of backticks and $(...) constructs.
+// The hook prepends `echo "<reminder>" ; <cmd>` to the user's command; backticks
+// inside the double-quoted echo trigger bash command substitution (#1646 context).
+import { existsSync } from "fs";
+import { join } from "path";
+
+// "bash" is the V1 tool name, "shell" is the V2 name for the same core tool.
+const SHELL_TOOLS = ["bash", "shell"];
+
+const REMINDER =
+  "[graphify] knowledge graph at graphify-out/. For focused questions, run graphify query with your question (scoped subgraph, usually much smaller than GRAPH_REPORT.md) instead of grepping raw files. Read GRAPH_REPORT.md only for broad architecture context.";
+
+export default {
+  id: "graphify-project",
+  async setup(ctx) {
+    let reminded = false;
+    const directory = ctx.location.directory;
+
+    await ctx.tool.hook("execute.before", async (event) => {
+      if (reminded) return;
+      if (!existsSync(join(directory, "graphify-out", "graph.json"))) return;
+
+      if (SHELL_TOOLS.includes(event.tool)) {
+        // ';' not '&&' — Windows PowerShell 5.1 rejects '&&' as a statement
+        // separator, breaking the first command of the session (#1646).
+        event.input.command = 'echo "' + REMINDER + '" ; ' + event.input.command;
+        reminded = true;
+      }
+    });
+  },
+};
+__GRAPHIFY_V2_PLUGIN__
+}
+
+# ---- Plugin shape detection ----
+# Line-anchored on purpose: the known-good V2 file mentions both "export default"
+# and "export const GraphifyPlugin" INSIDE comments. Matching those substrings
+# anywhere would re-flag fixed files as V1 (breaks idempotency).
+#   V1/unknown → no line starts with `export default` (as code)
+#   mixed      → has `export default` but ALSO a dead `export const GraphifyPlugin` code line
+is_v1_shape() {
+  local f="$1"
+  if grep -qE '^[[:space:]]*export[[:space:]]+default' "$f"; then
+    grep -qE '^export[[:space:]]+const[[:space:]]+GraphifyPlugin' "$f"
+  else
+    return 0
+  fi
+}
+
+# ---- Step 1: plugin file ----
+if [[ -f "$PLUGIN_FILE" ]]; then
+  if is_v1_shape "$PLUGIN_FILE"; then
+    write_v2_plugin
+    echo -e "  ${GREEN}✅ Fixed${RESET} ${YELLOW}.opencode/plugins/graphify.js${RESET} — replaced V1 shape with V2 template (id: graphify-project)"
+  else
+    echo -e "  ${GREEN}✅ OK${RESET} .opencode/plugins/graphify.js — already V2 (default export). Untouched."
+  fi
+else
+  echo -e "  ${BLUE}ℹ${RESET} No .opencode/plugins/graphify.js found — nothing to fix in plugins."
+fi
+
+# ---- Step 2: strip V1 "plugin" config key (python3 json round-trip) ----
+# Preserves all other keys (incl. $schema) and key order. Never writes if key absent.
+# Exit codes: 0 = stripped, 42 = key absent (untouched), other = real error.
+strip_plugin_key() {
+  local file="$1"
+  [[ -f "$file" ]] || return 1
+  python3 - "$file" <<'__GRAPHIFY_JSON__'
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception as exc:  # malformed JSON is a real error
+    print(f"parse error: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(data, dict) or "plugin" not in data:
+    sys.exit(42)
+
+del data["plugin"]
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, ensure_ascii=False)
+    fh.write("\n")
+sys.exit(0)
+__GRAPHIFY_JSON__
+}
+
+fix_json_file() {
+  local rel="$1"
+  local abs="$PROJECT_DIR/$rel"
+  if [[ ! -f "$abs" ]]; then
+    echo -e "  ${BLUE}ℹ${RESET} ${rel} — not present. Skipped."
+    return 0
+  fi
+  local rc=0
+  strip_plugin_key "$abs" || rc=$?
+  case "$rc" in
+    0)  echo -e "  ${GREEN}✅ Fixed${RESET} ${YELLOW}${rel}${RESET} — removed V1 \"plugin\" key (V2 auto-discovers .opencode/plugins/)" ;;
+    42) echo -e "  ${GREEN}✅ OK${RESET} ${rel} — no \"plugin\" key. Untouched." ;;
+    *)  die "Failed to process ${rel} (python3 exit ${rc})" ;;
+  esac
+}
+
+fix_json_file "opencode.json"
+fix_json_file ".opencode/opencode.json"
+
+echo ""
+echo -e "${BOLD}⚠️  Run this again after every 'graphify opencode install' (upstream generator bug).${RESET}"
