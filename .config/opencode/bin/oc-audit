@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""oc-audit - owner-side session/agent observability for opencode.
+
+Opens the opencode SQLite store READ-ONLY and prints AGGREGATES ONLY.
+It never reads the credential table and never prints message content.
+
+WHY THIS EXISTS
+  Config floors on ~/.local/share/opencode/{log,storage}* and on the opencode.db
+  path (read|edit|external_directory lanes) mean NO AGENT can run the
+  variant/spend audit that AGENTS.md prescribes. The owner's shell is the one
+  surface that is not vetoed, so the audit lives here.
+
+MEASURED FACTS ENCODED HERE (do not "fix" them)
+  * data.model may carry `variant` or may not. Absent variant prints `(none)`,
+    which does NOT mean the agent uses no variant - the export drops it.
+  * Name skew: `session_id` (opencode 2.2.5 / homesrv) vs `sessionID` (2.3.0).
+  * `session_v2.model` is EMPTY and client-side `cost` reads 0, so only REQUESTS
+    are countable locally. Money is gateway-console only.
+  * The `message` table is a V1 zombie; `session_message` is the live one.
+"""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from collections import Counter
+from urllib.parse import quote
+
+DEFAULT_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+DEFAULT_LOG = os.path.expanduser("~/.local/share/opencode/log/opencode.log")
+# never selected, never printed - secrets or message bodies
+FORBIDDEN_TABLES = {"credential", "auth", "account", "part", "session_share"}
+MSG_TABLES = ("session_message", "message")
+SESS_TABLES = ("session", "session_v2")
+
+
+def warn(msg):
+    print("oc-audit: " + msg, file=sys.stderr)
+
+
+# ---------------------------------------------------------------- safety
+_SECRET_KEY = re.compile(
+    r"(?i)\b(authorization|proxy-authorization|bearer|x-api-key|api[_-]?key|"
+    r"access[_-]?token|id[_-]?token|refresh[_-]?token|client[_-]?secret|"
+    r"password|passwd|secret)\b(\s*[:=]\s*)(\S+)"
+)
+_SECRET_SHAPE = re.compile(
+    r"\b(eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,}){0,2}|ya29\.[A-Za-z0-9_./-]{8,}|"
+    r"AIza[0-9A-Za-z_-]{16,}|sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|"
+    r"glpat-[A-Za-z0-9_-]{12,})\b"
+)
+
+
+def scrub(text):
+    """Redact anything shaped like a credential before it can reach stdout."""
+    text = _SECRET_KEY.sub(lambda m: m.group(1) + m.group(2) + "<redacted>", text)
+    return _SECRET_SHAPE.sub("<redacted>", text)
+
+
+# ---------------------------------------------------------------- db
+def open_db(path):
+    if not os.path.exists(path):
+        warn("database not found: %s - nothing audited, no zeros invented" % path)
+        return None
+    con = None
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % quote(path), uri=True, timeout=4)
+    except sqlite3.Error as exc:
+        warn("read-only URI open failed (%s); retrying read-write handle with "
+             "PRAGMA query_only (WAL/-shm is the usual cause)" % exc)
+    if con is None:
+        try:
+            con = sqlite3.connect(path, timeout=4)
+            con.execute("PRAGMA query_only=ON")
+        except sqlite3.Error as exc:
+            warn("cannot open %s: %s" % (path, exc))
+            return None
+    try:
+        con.execute("PRAGMA busy_timeout=4000")
+        jm = con.execute("PRAGMA journal_mode").fetchone()
+        if jm and str(jm[0]).lower() == "wal":
+            warn("journal_mode=wal; counts are as-committed, uncommitted WAL "
+                 "frames from live sessions may be missing")
+    except sqlite3.Error as exc:
+        warn("pragma probe failed: %s" % exc)
+    return con
+
+
+def table_names(con):
+    try:
+        return {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+    except sqlite3.Error as exc:
+        warn("sqlite_master unreadable: %s" % exc)
+        return set()
+
+
+def columns_of(con, name):
+    try:
+        return [r[1] for r in con.execute('PRAGMA table_info("%s")' % name)]
+    except sqlite3.Error:
+        return []
+
+
+def first_of(cands, names):
+    for c in cands:
+        if c in names:
+            return c
+    return None
+
+
+# ---------------------------------------------------------------- parsing
+def dig(obj, *keys):
+    cur = obj
+    for k in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(k)
+    return cur
+
+
+def maybe_json(v):
+    if isinstance(v, dict):
+        return v
+    if isinstance(v, str):
+        s = v.strip()
+        if s.startswith("{") or s.startswith("["):
+            try:
+                out = json.loads(s)
+                return out if isinstance(out, dict) else None
+            except Exception:
+                return None
+    return None
+
+
+def day_of(v):
+    if v is None or v == "":
+        return "(no-day)"
+    if isinstance(v, str) and re.match(r"\d{4}-\d\d-\d\d", v):
+        return v[:10]
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return "(bad-day)"
+    if f > 1e12:
+        f /= 1000.0
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(f))
+    except (OverflowError, OSError, ValueError):
+        return "(bad-day)"
+
+
+def normalize(raw, cols):
+    """Map one row onto the audit fields, tolerating both key/column spellings."""
+    data = {}
+    for k in ("data", "message", "json", "payload"):
+        got = maybe_json(raw.get(k))
+        if got:
+            data = got
+            break
+    paths_model = [("model", "modelID"), ("model", "model_id"), ("model", "id"),
+                   ("modelID",), ("model_id",), ("model",),
+                   ("info", "modelID"), ("info", "model", "modelID"),
+                   ("modelInfo", "modelID"), ("provider", "modelID")]
+    paths_variant = [("model", "variant"), ("variant",), ("info", "variant"),
+                     ("modelInfo", "variant")]
+    paths_agent = [("agent",), ("agentID",), ("mode",), ("info", "agent"),
+                   ("assistant", "agent")]
+    paths_role = [("role",), ("info", "role")]
+
+    def pick(paths):
+        """Try nested JSON paths, then same-named columns (2.2.5 vs 2.3.0 skew)."""
+        for p in paths:
+            v = dig(data, *p)
+            if isinstance(v, dict):
+                v = v.get("modelID") or v.get("id") or v.get("name")
+            if v in (None, "", [], {}):
+                v = raw.get(p[0]) if len(p) == 1 else None
+                if isinstance(v, dict):
+                    v = v.get("modelID") or v.get("id") or v.get("name")
+                elif isinstance(v, str):
+                    v = (maybe_json(v) or {}).get("modelID") or None
+            if isinstance(v, (str, int, float)) and str(v):
+                return str(v)
+        return None
+
+    model = pick(paths_model) or "(unknown)"
+    variant = pick(paths_variant) or "(none)"
+    agent = pick(paths_agent) or "(unknown)"
+    role = pick(paths_role) or ""
+    sid = (data.get("sessionID") or data.get("session_id")
+           or raw.get("sessionID") or raw.get("session_id")
+           or raw.get("session") or "(no-session)")
+    when = (dig(data, "time", "created") or dig(data, "time", "createdAt")
+            or raw.get("time_created") or raw.get("timeCreated")
+            or raw.get("created_at") or raw.get("created"))
+    tok = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
+    num = lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+    return {
+        "model": model, "variant": variant, "agent": agent,
+        "role": role, "sid": str(sid), "day": day_of(when),
+        "input": num(tok.get("input")) or num(raw.get("tokens_input")),
+        "output": num(tok.get("output")) or num(raw.get("tokens_output")),
+        "reason": num(tok.get("reasoning")),
+        "cread": num(dig(tok, "cache", "read")) or num(raw.get("cache_read")),
+        "cwrite": num(dig(tok, "cache", "write")),
+        "keys": tuple(sorted(str(k) for k in data)),
+        "cols": set(cols),
+    }
+
+
+def iter_messages(con, table, limit=None):
+    """Newest-first scan: an audit that starts at the oldest row is useless."""
+    cols = columns_of(con, table)
+    if not cols:
+        warn("table %s has no columns (or does not exist) - skipped" % table)
+        return
+    keep = [c for c in cols
+            if c not in ("content", "text", "parts", "blob", "value", "data_")]
+    sql = 'SELECT %s FROM "%s"' % (", ".join('"%s"' % c for c in keep), table)
+    tcol = first_of(["time_created", "timeCreated", "created_at", "created",
+                     "time_updated", "id"], set(cols))
+    if tcol:
+        sql += ' ORDER BY "%s" DESC' % tcol
+    if limit:
+        sql += " LIMIT %d" % int(limit)
+    bad = 0
+    try:
+        cur = con.execute(sql)
+    except sqlite3.Error as exc:
+        warn("select on %s failed: %s" % (table, exc))
+        return
+    names = [d[0] for d in cur.description]
+    for row in cur:
+        try:
+            yield normalize(dict(zip(names, row)), names)
+        except Exception as exc:  # never a bare traceback
+            bad += 1
+            if bad == 1:
+                warn("unparsable row in %s (%s); first of these counted" % (table, exc))
+    if bad:
+        warn("%d unparsable rows in %s" % (bad, table))
+
+
+def msg_table(con):
+    """Pick the message source that actually resolves model+agent, and SAY how."""
+    cache = getattr(msg_table, "cache", None)
+    if cache is not None:
+        return cache
+    names = table_names(con)
+    cands = [t for t in MSG_TABLES if t in names]
+    cands += [t for t in sorted(names)
+              if "message" in t and t not in cands and t not in FORBIDDEN_TABLES]
+    if not cands:
+        warn("no message table found (looked for %s); present: %s"
+             % (", ".join(MSG_TABLES), ", ".join(sorted(names)) or "(none)"))
+        return None
+    best, best_rate, best_keys = None, -1.0, ()
+    report = []
+    for t in cands:
+        tot = ok = 0
+        keys = Counter()
+        for m in iter_messages(con, t, 200):
+            tot += 1
+            keys.update(m["keys"])
+            if m["model"] != "(unknown)" and m["agent"] != "(unknown)":
+                ok += 1
+        rate = (ok / tot) if tot else 0.0
+        report.append("%s: %d newest rows, model+agent resolved in %d (%d%%)"
+                      % (t, tot, ok, round(100 * rate)))
+        if rate > best_rate:
+            best, best_rate, best_keys = t, rate, tuple(k for k, _ in keys.most_common(16))
+    for line in report:
+        warn("source probe - " + line)
+    if best is None:
+        return None
+    if best_rate <= 0:
+        warn("NO message source resolves model/agent. JSON top-level keys seen "
+             "(keys only, never values): %s" % (", ".join(best_keys) or "(none)"))
+        warn("read this as a schema change, not as zero usage - fix the paths in "
+             "normalize() against those keys")
+    else:
+        warn("chosen source: %s (%d%% of its newest 200 rows resolve model+agent); "
+             "JSON keys of those rows: %s" % (best, round(100 * best_rate),
+                                              ", ".join(best_keys)))
+    msg_table.cache = best
+    return best
+
+
+# ---------------------------------------------------------------- output
+def table_print(header, rows, right=()):
+    if not rows:
+        print("(no rows)")
+        return
+    w = [len(h) for h in header]
+    for r in rows:
+        for i, c in enumerate(r):
+            w[i] = max(w[i], len(str(c)))
+    def fmt(cells):
+        return "  ".join(
+            str(c).rjust(w[i]) if header[i] in right else str(c).ljust(w[i])
+            for i, c in enumerate(cells)).rstrip()
+    print(fmt(header))
+    for r in rows:
+        print(fmt(r))
+
+
+# ---------------------------------------------------------------- subcommands
+def cmd_models(a, con):
+    t = msg_table(con)
+    if not t:
+        return 1
+    agg = Counter()
+    roles = Counter()
+    seen = 0
+    for m in iter_messages(con, t, a.limit):
+        seen += 1
+        roles[m["role"] or "(no-role)"] += 1
+        if a.role != "all" and m["role"] not in ("", a.role):
+            continue
+        agg[(m["agent"], m["day"], m["model"], m["variant"])] += 1
+    if not seen:
+        warn("table %s has 0 rows - nothing to report (not a zero to print)" % t)
+        return 1
+    rows = [[k[0], k[1], k[2], k[3], v] for k, v in
+            sorted(agg.items(), key=lambda x: (x[0][0], x[0][1], -x[1]))]
+    print("source table: %s   message rows scanned: %d" % (t, seen))
+    table_print(["AGENT", "DAY", "MODEL", "VARIANT", "REQUESTS"], rows, ("REQUESTS",))
+    tot = sum(agg.values())
+    print("\ntotal requests counted: %d   role mix: %s" % (
+        tot, ", ".join("%s=%d" % (r, n) for r, n in roles.most_common())))
+    print("NOTE: VARIANT `(none)` = the key is absent in that row's JSON, not "
+          "proof the agent has no variant (console export drops #variant).")
+    print("NOTE: `cost` reads 0 client-side - requests only, money = gateway console.")
+    return 0
+
+
+def cmd_agents(a, con):
+    t = msg_table(con)
+    if not t:
+        return 1
+    per = {}
+    seen = 0
+    for m in iter_messages(con, t, a.limit):
+        seen += 1
+        d = per.setdefault(m["agent"], {"msgs": 0, "sessions": set(), "input": 0,
+                                        "output": 0, "cread": 0, "cwrite": 0,
+                                        "models": set()})
+        d["msgs"] += 1
+        d["sessions"].add(m["sid"])
+        d["input"] += m["input"]
+        d["output"] += m["output"]
+        d["cread"] += m["cread"]
+        d["cwrite"] += m["cwrite"]
+        d["models"].add("%s/%s" % (m["model"], m["variant"]))
+    if not seen:
+        warn("table %s has 0 rows - nothing to report" % t)
+        return 1
+    rows = [[k, len(v["sessions"]), v["msgs"], v["input"], v["output"],
+             v["cread"], v["cwrite"], len(v["models"])]
+            for k, v in sorted(per.items(), key=lambda x: -x[1]["msgs"])]
+    table_print(["AGENT", "SESSIONS", "MESSAGES", "INPUT", "OUTPUT",
+                 "CACHE.READ", "CACHE.WRITE", "MODEL+VAR"], rows,
+                ("SESSIONS", "MESSAGES", "INPUT", "OUTPUT", "CACHE.READ",
+                 "CACHE.WRITE", "MODEL+VAR"))
+    names = table_names(con)
+    st = first_of(SESS_TABLES, names)
+    if st:
+        scols = set(columns_of(con, st))
+        aid = first_of(["agent"], scols)
+        if aid:
+            try:
+                c = Counter(str(r[0] or "(unknown)") for r in con.execute(
+                    'SELECT "%s" FROM "%s"' % (aid, st)))
+                print("\nsession-table agent column (%s.%s): %s" % (
+                    st, aid, ", ".join("%s=%d" % (k, v) for k, v in c.most_common())))
+            except sqlite3.Error as exc:
+                warn("session-table agent rollup failed: %s" % exc)
+        else:
+            print("\nsession table %s has no `agent` column - SESSIONS above is "
+                  "distinct session ids seen on messages" % st)
+    else:
+        warn("no session table found (looked for %s)" % ", ".join(SESS_TABLES))
+    print("NOTE: token sums come from data.tokens; cache.write is often 0 in V2.")
+    return 0
+
+
+def tail(path, cap):
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > 8_000_000:
+                fh.seek(max(0, size - 8_000_000))
+                fh.readline()
+            blob = fh.read()
+    except OSError as exc:
+        warn("cannot read %s: %s" % (path, exc))
+        return None
+    lines = blob.decode("utf-8", "replace").splitlines()
+    return lines[-cap:]
+
+
+def cmd_errors(a, con):
+    lines = tail(a.log, a.scan)
+    if lines is None:
+        return 1
+    err = [l for l in lines if "level=ERROR" in l]
+    used = "level=ERROR"
+    if not err:
+        alt = [l for l in lines if re.search(r"\bERROR\b", l)]
+        if alt:
+            err, used = alt, "regex \\bERROR\\b (no level=ERROR field)"
+    print("log: %s   scanned last %d lines   filter: %s   errors: %d   showing: %d"
+          % (a.log, len(lines), used, len(err), min(a.n, len(err))))
+    if not err:
+        print("(no error lines in the scanned window)")
+    for l in err[-a.n:]:
+        s = scrub(l)
+        print("  " + (s[:220] + " ...[truncated]" if len(s) > 220 else s))
+    c = Counter()
+    for l in lines:
+        for tok in re.findall(r"provider\.[A-Za-z0-9_.-]+", l):
+            c[tok] += 1
+        for tok in re.findall(r"\b(?:429|4\d\d|5\d\d)\b", l):
+            c["http " + tok] += 1
+        if "Blocked by configuration policy" in l:
+            c["policy veto (floor)"] += 1
+        if "Permission denied" in l:
+            c["frontmatter deny"] += 1
+    if c:
+        print("\nmost frequent provider / status / veto tokens (counts only, no payloads):")
+        for k, v in c.most_common(12):
+            print("  %-34s %d" % (k, v))
+    print("\nNOTE: floors emit NO pattern in the log (measured: 53 lines, 0 policy "
+          "mentions) - use oc-floors --why for attribution.")
+    return 0 if err or c else 1
+
+
+def cmd_tables(a, con):
+    names = table_names(con)
+    if not names:
+        warn("no tables visible - is this the right db?")
+        return 1
+    rows = []
+    for n in sorted(names):
+        if n in FORBIDDEN_TABLES:
+            rows.append([n, "(not read: secret/message store)", "-"])
+            continue
+        cnt = "-"
+        try:
+            cnt = str(con.execute('SELECT count(*) FROM "%s"' % n).fetchone()[0])
+        except sqlite3.Error:
+            pass
+        rows.append([n, cnt, ",".join(columns_of(con, n))])
+    table_print(["TABLE", "ROWS", "COLUMNS"], rows, ("ROWS",))
+    print("\nNOTE: %s are never opened by this tool." % ", ".join(sorted(FORBIDDEN_TABLES)))
+    return 0
+
+
+# ---------------------------------------------------------------- main
+def main():
+    p = argparse.ArgumentParser(
+        prog="oc-audit",
+        description="Aggregate-only session/agent audit of the opencode store. "
+                    "Read-only; never prints credentials or message content.",
+        epilog="Exit 1 when the db or the log is missing or empty - this tool "
+               "does not print invented zeros.")
+    p.add_argument("--db", default=DEFAULT_DB, help="opencode sqlite store (default: %(default)s)")
+    p.add_argument("--log", default=DEFAULT_LOG, help="opencode log (default: %(default)s)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    m = sub.add_parser("models", help="requests per model+variant, by agent and day")
+    m.add_argument("--role", default="assistant", help="'assistant' (default) or 'all'")
+    m.add_argument("--limit", type=int, default=0, help="cap rows scanned (0 = all)")
+    g = sub.add_parser("agents", help="sessions, messages and token sums per agent")
+    g.add_argument("--limit", type=int, default=0)
+    e = sub.add_parser("errors", help="last ERROR lines + provider/status token counts")
+    e.add_argument("-n", type=int, default=20, help="error lines to print (default 20)")
+    e.add_argument("--scan", type=int, default=4000, help="log lines to scan (default 4000)")
+    sub.add_parser("tables", help="what this build actually has: tables, rows, columns")
+    a = p.parse_args()
+    if a.cmd in ("models", "agents", "tables"):
+        con = open_db(a.db)
+        if con is None:
+            return 1
+    else:
+        con = None
+    try:
+        return {"models": cmd_models, "agents": cmd_agents,
+                "errors": cmd_errors, "tables": cmd_tables}[a.cmd](a, con)
+    finally:
+        if con is not None:
+            con.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:  # deliberate: no bare traceback for the owner
+        warn("unexpected failure in %s: %s: %s" % (
+            os.environ.get("_OC_AUDIT_CMD", "oc-audit"), type(exc).__name__, exc))
+        sys.exit(2)

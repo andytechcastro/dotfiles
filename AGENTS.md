@@ -81,6 +81,16 @@ aborts in the wrapper: `Profile '<name>' not found. Available: opencodego`.
 
 Manual build: `export <needed secrets>` then `cd .config/opencode/builder && go run main.go`.
 
+**Technical permissions = one source.** `builder/templates/permissions/technical.yaml` holds the 29
+deny maps for the 7 technical agents; each template frontmatter carries `{file:templates/permissions/technical.yaml}`
+instead of a copy (`main.go` never parses frontmatter YAML, so the include splices and emission stays
+byte-passthrough — verified BYTE-EXACT 15/15). **Contract: the fragment MUST NOT end with a trailing
+newline** — it is spliced verbatim, so a final `\n` becomes a blank line before `---` in all 7 artifacts
+(that is also why the fragment carries no header comment of its own). `preflightPermissions` aborts the
+build — before the first write — on: missing fragment, trailing newline, literal `permissions:` block left
+in a technical template, missing/duplicated directive, or a resolved block ≠ 29 maps. Golden suite:
+`cd builder && go test -run TestPermissions` (sandboxes only, never writes `agent/`).
+
 ### Model Profiles — live state (`opencodego`, the only profile)
 
 | Key | Model |
@@ -235,6 +245,12 @@ Repo-side essentials:
 - **P1.5** hostile spec audit before any write; subagents answer (A) assumptions (B) failure modes
   (C.1) invariants (C.2) owner decisions + VERDICT. Static analysis only, zero disk writes,
   ADR drafted in memory/RFC as `Proposed`.
+  **Relevance gate (2026-11-23, owner ruling):** findings are classified `S0` (attacks the logic of the
+  stated fix) / `S1` (breakage or staleness caused by THIS diff) / `S2` (real but out of scope) — only
+  `S0`/`S1` may gate a verdict, `S0+S1 ≥ 2` makes a valid gate, `S2` goes to a shortlist with severity,
+  capped at 4 findings/ticket, and owner `RULINGS-EN-FIRME` are never re-litigated as open risks.
+  Canonical wording lives in `prompts/subagent_behavior.md` §1b + `prompts/commander_behavior.md`
+  (Anti-Sycophancy / C.2 filters) — this line is a pointer, not a duplicate (ADR 0009).
 - **P2** plan approval gates Phase 3 (Plannotator, Spanish plan text).
 - **P3** atomic delegation + ADR written to `docs/adr/NNNN-*.md` (`Proposed`).
 - **P4** Spec Drift Check (`git diff` vs approved spec), ADR → `Accepted`, CHANGELOG, `graphify update .`.
@@ -247,18 +263,77 @@ Frontmatter uses an **ordered `permissions:` LIST** of `{action, resource, effec
 singular `permission:` map (V2 auto-migrates it; the LIST is the contract). Actions V2 actually
 evaluates (proved dynamically 2026-11-16): `shell`, `edit` (write/patch), `read`, `glob`, `grep`,
 `webfetch`, `websearch`, `subagent` (resource = child agent id), `external_directory`. The old
-`bash:`/`task:` twin vocabulary is **dead code — do not reintroduce**.
+`bash:`/`task:` twin vocabulary is **dead code — do not reintroduce**. **Frontmatter `permissions:` does
+not accept `{file:}` includes** — see `prompts/_subagent_permissions.md` header (NOT DRY).
 
 **Deny-only layout:** no matching rule → **ALLOW** (measured v2.3.0, 17/17; the documented `?? ask`
 default never fires, headless agents cannot deadlock). Every matched deny is hard and silent:
-`Permission denied: <action>`. Last-match-wins among denies. Shell resources match **RAW command
-text** (no `~`/`$HOME` expansion). `write`/`edit: ask` scalars stay dropped.
-`experimental.policies` supports multiple actions; `tool.use "<action>:<glob>"` floors evaluate BEFORE
-any agent rule and emit `Blocked by configuration policy`. **27 live floors** cover
-read/edit/shell × `*.ssh*`, `*.env*`, `*.secret_envs*`, `*.netrc*`, `*.config/gh/hosts.yml*`,
-`*auth.json*`, `*opencode.db*`, `*cli-proxy-api*`, `*.config/opencode/opencode.json*`. Accepted cost:
-floors cannot lift with allows, so `.env.example` reads are blocked and `source ~/.secret_envs` is
-unavailable to agents (secrets must already be in the daemon env, loaded by `~/.zshrc` first).
+`Permission denied: <action>`. **Last-match-wins**, so order is a trap: in the personal agents the
+catch-all `- { action: shell, resource: "*", effect: deny }` must be the FIRST rule and **no allow may
+follow it** (a later allow re-opens the hole). `write`/`edit: ask` scalars stay dropped. Shell resources
+match **RAW command text** (no `~`/`$HOME` expansion).
+
+**Matcher semantics (measured 2026-11-23, `docs/evidence/floors-b1-killgate.log` §P2–P6 — this replaces
+the false "anchored at the path END / substring anywhere" sentence):** case-sensitive comparison against
+the **raw string passed to the tool** — never `~`/`$HOME` expanded, never `realpath`-ed; `*` crosses `/`;
+dots are not special; a bare `X` with no preceding `/` does not match (C3: "File not found", not a veto).
+Per action: `read:`/`edit:` floors are **END-anchored on the passed path** — `*/X` blocked `…/zzanchor`
+at 3 depths (A3–A5) and a relative path containing `/` (A9), but did NOT block `X` mid-path (A10), a
+child of `X` (A11), `X.local` (A6) or `.X` (A7): hence the trio `*/X` + `*/X/*` + `*/X.*` (P4).
+`shell:` floors are plain **substring of the raw command text** (B7/B8).
+**Whole-call kill:** a single vetoed token drops the ENTIRE call before execution — in
+`cmd1; echo ok; cmd2` nothing runs if any segment mentions a protected token (B4 §3: 6/6 chained probes
+died, `exit` never reached). Agents therefore materialize probe scripts with the `write` tool and let
+shell run only the script path.
+
+**Floors do not see resolved paths:** `cd <dir> && cat <relative>` returns the floored file's content
+(B1 C1) and a symlink into a guarded dir reads clean (B1 A13, B9b `cat can1/lnk2` → content reached the
+model), because `permission.evaluate` receives **no `cwd`** (B9b run7: `cwd=None`) and matching is on the
+text passed, not the path resolved.
+
+**`grep`/`glob` floors are NOT writable as usable rules.** The engine accepts the action names (B1 §P1),
+but the matcher inspects **only the `pattern` argument, never `path`** (B1 §P2: `grep(pattern=…,
+path="…/zzgpath")` with floor `grep:*zzgpath*` completed; token in `pattern` + clean `path` was vetoed;
+same for `glob`). A floor like `grep:*/.ssh*` is **decorative** — it only cuts someone who types a
+credential path into a search pattern, which is the useless case. **Closed by B11/B13 at the config layer,
+no plugin:** use the **`external_directory`** lane, whose matcher DOES read `path` for grep/glob/read, and
+which is evaluated **only outside the project root** ⇒ zero false positives on repo work. Residual: inside
+the root the lane never fires, and shell `external_directory` sees only the resolved cwd (file arguments
+invisible → `cat <abs>` stays open). `grep:`/`glob:` floors stay at **0 entries, permanently**.
+
+**Counts are DERIVED, not written here** (ADR 0013: an operative doc must not carry counters that decay
+inside the same phase — the 2026-11-23 "70 `tool.use` / 14 markers / shell 24" table in this file was
+obsolete before the phase ended). Source of truth = `builder/templates/config/config.json`
+(the generated `opencode.json` is floored on purpose; do not read it to count):
+
+```bash
+python3 -c "
+import json,collections
+p=json.load(open('.config/opencode/builder/templates/config/config.json'))['experimental']['policies']
+print('policies',len(p), collections.Counter(x['resource'].split(':')[0] for x in p if x['action']=='tool.use'),
+      'provider.use',sum(1 for x in p if x['action']=='provider.use'))"
+```
+
+Last recorded **2026-11-23** (sha256 `52686e9675baf4aac903cf5fea0dcbdcd4bf31819ca9a0e55add9b06c7d79cde`,
+239 lines): **114 policies = 110 `tool.use`** (read 36 · edit 36 · shell **7** · external_directory 31 ·
+grep 0 · glob 0 · **0 markers**) **+ 4 `provider.use`**. Coverage: `.ssh`, `.env` family, `.secret_envs`,
+`.netrc`, `.config/gh/hosts.yml`, `auth.json`, `mcp-auth.json`, `account.json`,
+`claude-account-source`, `antigravity-oauth-token`, `opencode.db`, `cli-proxy-api`,
+`.config/opencode/opencode.json{,c}`, `/proc/*/environ`, plus session stores
+(`~/.local/share/opencode/{log,storage}*`, `~/.engram/engram.db*`). Deliberately **not** floored:
+`~/.local/share/opencode/tool-output*` (backing store for squeez/DCP elided-output retrieval — flooring it
+breaks context compression) and any `shell:` lane on the stores (would brick `engram`/`sqlite3`). Accepted
+costs stand: floors cannot lift with allows, so `.env.example`-shaped reads are blocked, and
+`source ~/.secret_envs` is unavailable to agents (secrets must already be in the daemon env, loaded by
+`~/.zshrc` first).
+
+**Shell lane = exactly 7 tripwires** (SHELL7): `*/.ssh/*` · `*/.secret_envs*` ·
+`*/.config/gh/hosts.yml*` · `*/opencode.db*` · `*/.config/opencode/opencode.json*` · `*/proc/*/environ*` ·
+`*printenv*`. The former 14 `shell:*squeez wrap*…` markers are **retired**: `--no-squeez` removed the
+marker they matched (hatch live in `plugins/squeez.js`) and the technical agents' substring frontmatter
+denies carry the git lane instead — with attribution (`Permission denied: shell`) that the floors never
+give. Git-write control is therefore **text signalling**, not enforcement: `bash /tmp/x.sh` with the push
+inside is `allow` (measured, B5 c4) and `cat <abs-path>` via shell is open (B11 case 4).
 
 - **Commander:** destructive-op denies only (`rm -rf /`, `rm -rf *`, `rm -rf /*`, `mkfs*`, `dd *`,
   `sudo rm*`, `chmod -R 777 /`). Orchestrator needs unrestricted bash to coordinate/commit/deploy.
@@ -272,9 +347,12 @@ unavailable to agents (secrets must already be in the daemon env, loaded by `~/.
   `139ddbd38e7213faf3c186b2224b69e0`); `barista`/`coach`/`chef` intentionally web-open (owner decision
   — new personal agents default to SEALED). The rule is provider- and tier-independent because every
   current model is remote.
-- **⚠ OPEN THREAT (ADR 0010):** squeez-wrapped shell commands **evade subagent frontmatter git
-  denies** — the deny matcher sees the wrapped raw text, not `git add*`. Until the daemon is restarted,
-  the `--no-squeez` escape hatch is not live either. Owner decision pending; Phase-4 security gate weighs in.
+- **ADR 0010 threat — CLOSED by architecture change (2026-11-23, SHELL7):** the 14 squeez-marker floors
+  are retired, so the `--no-squeez` hatch disarms nothing at the floor layer, and git writes rest on the
+  technical agents' **substring** frontmatter denies (B5: `--no-squeez git add zz` → `Permission denied`).
+  What remains is not a bug to fix but the honest limit of text matching: `bash /tmp/x.sh` with the write
+  inside and `cat <abs-path>` are `allow` (measured) — closing them needs the parked plugin
+  (`docs/parked/floors.ts`) or OS isolation, which the owner rejected.
 
 ### Sub-Agent Communication Protocol
 
@@ -339,9 +417,10 @@ vars only.
 |---------|----------|
 | Generated files missing | `cd .config/opencode/builder && MODEL_PROFILE=opencodego go run main.go` (never `oc --rebuild` from a live session) |
 | Missing tools | Builder needs `go` only; `bun` is not installed |
-| Architecture violation | `go run .config/opencode/tool/hex_check.go` in the project root |
+| Architecture violation | `go run "$HOME/.config/opencode/tool/hex_check.go"` in the project root (absolute: the checker lives in this repo, reachable via the `~/.config/opencode` symlink; exit 0 clean · 1 violations · 2 cannot analyze) |
 | MCP server fails to connect | Check that its `_requires_env` vars are set |
-| Command unexpectedly blocked | `Permission denied: <action>` = frontmatter deny matched (last-match-wins, raw-text globs, `*` crosses `/`). `Blocked by configuration policy` = `tool.use` floor. No missing-catch-all failure mode since 2026-11-16 |
+| Command unexpectedly blocked | Two layers, different messages. `Permission denied: <action>` = agent frontmatter deny (last-match-wins, raw-text globs, `*` crosses `/`) — names the action. `Blocked by configuration policy` = `tool.use` floor in `experimental.policies` (evaluated BEFORE frontmatter, **zero attribution**: no pattern/resource in the message or in `--log-level debug`). Either way: **one protected literal anywhere in the call kills the WHOLE call** — in `cmd1; echo ok; cmd2` nothing runs (B4 §3); materialize probe scripts with `write` and let shell only run the script path. Floors match the **raw string passed** (no `~`/`$HOME`/realpath); `read:`/`edit:` are END-anchored → need the trio `*/X` + `*/X/*` + `*/X.*`; `shell:` is substring of command text (veto by mention); search-by-path is floored via **`external_directory`** (reads `path`, fires only OUTSIDE the project root), never via `grep:`/`glob:` floors (they only see `pattern`). No missing-catch-all failure mode since 2026-11-16. Semantics + counts: `prompts/_subagent_permissions.md` §6, ADR 0013 |
+| Policy/floor edit has no effect | `experimental.policies` does **not** hot-reload in the live daemon (B9b Q5b: no hot reload; only `agent/*.md` are re-picked up). Needs rebuild + owner-side restart. Verify template state from `builder/templates/config/config.json`, never the generated `opencode.json` (floored by design) |
 | Custom command uses disabled agent | `command/*.md` — `agent:` must point to an enabled agent |
 | Builder deprecated Go APIs | `os.ReadFile`/`os.WriteFile`/`os.ReadDir` |
 | Model profile not found | Only `opencodego` exists since 2026-11-15; `oc --set-current opencodego` or `MODEL_PROFILE=opencodego` |

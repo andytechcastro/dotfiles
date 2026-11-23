@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""oc-floors - attribute a config-policy veto to the exact entry that caused it.
+
+A floor veto prints `Blocked by configuration policy` with NO pattern and no
+attribution, not even under --log-level debug (measured: 53 log lines, 0 policy
+mentions). This tool answers "which entry cut me" offline, in the owner's shell.
+
+SOURCES COMPARARED
+  * template : builder/templates/config/config.json   (what SHOULD be enforced)
+  * generated: ~/.config/opencode/opencode.json       (what IS enforced right now)
+  experimental.policies has NO hot-reload (measured): template-only entries are
+  not enforced until rebuild + service restart. That difference is reported as
+  DRIFT, and every hit is labelled with the source it came from.
+
+MEASURED SEMANTICS EMULATED (see --selftest)
+  * case-sensitive comparison against the RAW string passed to the tool: no `~`,
+    no `$HOME`, no realpath resolution (floors do not see resolved paths).
+  * `*` crosses `/`; dots are not special; a bare token with no preceding `/`
+    does not match.
+  * read:/edit: floors are END-anchored on the passed path -> hence the trio
+    `*/X` + `*/X/*` + `*/X.*`. A pattern without any `/` cannot match a path.
+  * shell: floors are a plain substring match on the command text -> they veto
+    MENTIONS, not accesses (that is why *printenv* cut a grep naming the word).
+  * grep:/glob: floors inspect only the `pattern` argument, never `path` -> a
+    path glob on those lanes is decorative.
+  * WHOLE-CALL KILL: if any segment of `a; b; c` matches, the entire call dies.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections import Counter
+
+GENERATED = os.path.expanduser("~/.config/opencode/opencode.json")
+TEMPLATE_REL = os.path.join(".config", "opencode", "builder", "templates",
+                            "config", "config.json")
+PATH_LANES = {"read", "edit", "write", "external_directory"}
+LIMIT_NOTE = ("NOTE: emulation. `~/.local` and `$HOME` are NOT expanded here - the "
+              "engine matches the raw string passed to the tool. Feed paths exactly "
+              "as the agent typed them.")
+
+
+def warn(m):
+    print("oc-floors: " + m, file=sys.stderr)
+
+
+# ---------------------------------------------------------------- loading
+def find_template(start=None):
+    cands = []
+    if start:
+        cands.append(os.path.join(start, TEMPLATE_REL))
+    d = os.getcwd()
+    while True:
+        cands.append(os.path.join(d, TEMPLATE_REL))
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    base = os.path.realpath(os.path.dirname(GENERATED))
+    cands.append(os.path.join(base, TEMPLATE_REL))
+    cands.append(os.path.join(os.path.expanduser("~"), "Proyectos", "dotfiles", TEMPLATE_REL))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def policies(path, label):
+    if not path or not os.path.isfile(path):
+        warn("%s not found at %s" % (label, path or "(unresolved)"))
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as exc:
+        warn("%s unreadable (%s: %s) - skipped" % (label, type(exc).__name__, exc))
+        return None
+    pol = (cfg.get("experimental") or {}).get("policies")
+    if not isinstance(pol, list):
+        warn("%s has no experimental.policies list" % label)
+        return None
+    out = []
+    for i, e in enumerate(pol):
+        if not isinstance(e, dict):
+            out.append({"i": i, "lane": "(malformed)", "pat": str(e),
+                        "effect": "?", "action": "?", "res": str(e)})
+            continue
+        act = str(e.get("action", "?"))
+        res = str(e.get("resource", ""))
+        eff = str(e.get("effect", "?"))
+        if act == "tool.use" and ":" in res:
+            lane, pat = res.split(":", 1)
+        elif act == "provider.use":
+            lane, pat = "provider.use", res
+        else:
+            lane, pat = (act if act != "tool.use" else "(no-lane)"), res
+        out.append({"i": i, "lane": lane, "pat": pat, "effect": eff,
+                    "action": act, "res": res})
+    return out
+
+
+def lane_counts(ents):
+    return Counter(e["lane"] for e in (ents or []))
+
+
+# ---------------------------------------------------------------- matcher
+_RX = {}
+
+
+def glob_body(pat):
+    out = []
+    i = 0
+    n = len(pat)
+    while i < n:
+        c = pat[i]
+        if c == "*":
+            out.append(".*")
+        elif c == "?":
+            out.append(".")
+        elif c == "[":
+            j = pat.find("]", i + 1)
+            if j == -1:
+                out.append(re.escape(c))
+            else:
+                cls = pat[i + 1:j]
+                if cls.startswith("!"):
+                    cls = "^" + cls[1:]
+                out.append("[" + cls.replace("\\", "\\\\") + "]")
+                i = j
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
+
+
+def rx(pat, kind):
+    key = (pat, kind)
+    if key not in _RX:
+        body = glob_body(pat)
+        _RX[key] = re.compile(body + (r"\Z" if kind == "full" else ""))
+    return _RX[key]
+
+
+def match(lane, pat, text):
+    """Return engine name on hit, else None. full=end-anchored, search=anywhere."""
+    kind = "full" if lane in PATH_LANES else "search"
+    m = rx(pat, kind).search(text) if kind == "search" else rx(pat, kind).match(text)
+    if m:
+        return "end-anchored-glob" if kind == "full" else "substring/glob-anywhere"
+    if kind == "full":  # a pattern that only matches as a substring is a real miss
+        return None
+    return None
+
+
+def path_tokens(text):
+    """Candidate `path` arguments a tool call would have carried."""
+    toks = [t for t in re.split(r"[\s\"'`;|&()]+", text) if t]
+    out = []
+    for t in toks:
+        if "/" in t or t.startswith(".") or t.startswith("~"):
+            if t not in out:
+                out.append(t)
+    if text not in out:
+        out.append(text)
+    return out
+
+
+def segments(text):
+    return [s.strip() for s in re.split(r"[;&|\n]+", text) if s.strip()]
+
+
+# ---------------------------------------------------------------- frontmatter
+_FM = re.compile(r"\{\s*action:\s*([A-Za-z_*]+)\s*,\s*resource:\s*[\"']?([^\"',}]+)[\"']?\s*,\s*effect:\s*([a-z]+)\s*\}")
+
+
+def frontmatter(path):
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError as exc:
+        warn("agent file unreadable: %s" % exc)
+        return None
+    out = []
+    for act, res, eff in _FM.findall(txt):
+        lane = act
+        pat = res
+        if act in PATH_LANES and ":" in res and not res.startswith("/"):
+            lane, pat = res.split(":", 1)
+        out.append({"lane": lane, "pat": pat, "effect": eff, "action": act, "res": res})
+    return out
+
+
+# ---------------------------------------------------------------- --why
+def why(a):
+    text = a.why
+    srcs = [("template", a.template_ents), ("generated", a.gen_ents)]
+    hits = []
+    for label, ents in srcs:
+        for e in ents or []:
+            if e["effect"] not in ("deny", "block"):
+                continue
+            if e["lane"] in ("grep", "glob"):
+                continue
+            if e["lane"] == "provider.use":
+                if rx(e["pat"], "search").search(text):
+                    hits.append((label, e, "provider-id mention (not a path veto)"))
+                continue
+            if e["lane"] == "shell":
+                if match("shell", e["pat"], text):
+                    hits.append((label, e, "whole command text"))
+                continue
+            for tok in path_tokens(text):
+                eng = match(e["lane"], e["pat"], tok)
+                if eng:
+                    hits.append((label, e, "%s  [%s]" % (tok, eng)))
+    fm = frontmatter(a.agent_file)
+    if fm:
+        for e in fm:
+            if e["effect"] != "deny":
+                continue
+            if e["lane"] == "shell":
+                if match("shell", e["pat"], text):
+                    hits.append(("frontmatter:" + os.path.basename(a.agent_file), e,
+                                 "whole command text"))
+            elif e["lane"] in PATH_LANES:
+                for tok in path_tokens(text):
+                    eng = match(e["lane"], e["pat"], tok)
+                    if eng:
+                        hits.append(("frontmatter", e, "%s  [%s]" % (tok, eng)))
+    print("INPUT  : %s" % text)
+    print("SEGMENTS: %d" % len(segments(text)))
+    if not hits:
+        print("\nNO MATCH - no config floor and no frontmatter rule cut this text.")
+        print("  * If a real call WAS vetoed: the string you tested is not the string")
+        print("    that was passed (the engine sees the raw path/commands, no `~` or")
+        print("    `$HOME` expansion) - or the veto came from the OTHER layer:")
+        print("    `Permission denied: <action>` = agent frontmatter, pass --agent.")
+        print("    `Blocked by configuration policy` = tool.use floor, zero attribution.")
+        print("  * grep:/glob: floors are excluded here on purpose: those actions only")
+        print("    ever see the `pattern` argument (measured), so a command string")
+        print("    cannot reproduce them. See --list for the decorative entries.")
+        print("\n" + LIMIT_NOTE)
+        return 1
+    seen_srcs = {h[0] for h in hits}
+    if len([s for s in seen_srcs if s in ("template", "generated")]) and \
+            a.template_counts != a.gen_counts:
+        print("DRIFT  : template and generated differ - hits are labelled by source."
+              " A template-only hit is NOT enforced until rebuild + restart.")
+    print("\nMATCHED %d entr%s:" % (len(hits), "y" if len(hits) == 1 else "ies"))
+    for label, e, where in hits:
+        print("  source=%-28s lane=%-17s effect=%s" % (label, e["lane"], e["effect"]))
+        print("    pattern = %s" % e["pat"])
+        print("    resource= %s" % e["res"])
+        print("    matched = %s" % where)
+        print("    verdict = %s" % verdict(label, e["lane"]))
+    kill = [s for s in segments(text)
+            for label, e, _ in hits if e["lane"] == "shell" and match("shell", e["pat"], s)]
+    if kill:
+        print("\nWHOLE-CALL KILL: these segments match (ALL are shown, any one drops")
+        print("the entire call - measured B4 §3: in `a; b; c` nothing runs, `exit` is")
+        print("never reached):")
+        for s in dict.fromkeys(kill):
+            print("  - %s" % s)
+    print("\n" + LIMIT_NOTE)
+    return 0
+
+
+def verdict(label, lane):
+    if label == "generated":
+        return "ENFORCED NOW (in the generated config the daemon reads)"
+    if label == "template":
+        return "TEMPLATE-ONLY - not enforced until rebuild + service restart " \
+               "(experimental.policies has no hot reload)"
+    return "frontmatter deny - yields `Permission denied: %s`, evaluated AFTER floors" % lane
+
+
+# ---------------------------------------------------------------- --list
+def suspect(e):
+    out = []
+    lane, pat, eff = e["lane"], e["pat"], e["effect"]
+    core = pat.strip("*").strip("/")
+    if lane in ("grep", "glob"):
+        out.append("DECORATIVE: grep/glob floors see only the `pattern` argument, "
+                   "never `path` (measured) - this cuts someone typing a path into "
+                   "a search pattern, which is the useless case")
+    if lane == "shell":
+        if "/" not in pat:
+            out.append("MENTION-SIGNAL: shell floors are substring-of-command-text, "
+                       "so this vetoes MENTIONS of the text, not accesses to anything")
+        if pat.endswith("*") and not pat.startswith("*/"):
+            out.append("BARE-TAIL-GLOB: `X*` is unanchored on the shell lane, so it "
+                       "fires anywhere in the text")
+    if lane in PATH_LANES:
+        if "/" not in pat:
+            out.append("UNMATCHABLE: read/edit/external_directory are end-anchored on "
+                       "the passed path, and a pattern with no `/` cannot match one "
+                       "(measured A6/A7/C3 -> 'File not found', not a veto)")
+        if pat.startswith("*/") and pat.endswith("*") and "/" not in core:
+            out.append("WILDCARD-TAIL over a short token: */%s* matches `%s`, `%s.anything` "
+                       "and `%s/anything`, but NOT a mid-path occurrence of %s. Do not "
+                       "assert the subsequence claim - test it: oc-floors --why \"<path>\""
+                       % (core, core, core, core, core))
+        if not pat.endswith("*") and not pat.endswith("/") and "/" in pat:
+            out.append("END-ANCHORED-ONLY: blocks the token itself but NOT its "
+                       "children (needs the */X/* sibling) nor X.suffix (needs */X.*)")
+    if eff not in ("deny", "block"):
+        out.append("EFFECT=%s: an allow in the same lane re-opens the hole because "
+                   "matching is last-match-wins" % eff)
+    return out
+
+
+def do_list(a):
+    tot = {"template": a.template_ents, "generated": a.gen_ents}
+    print("SOURCES")
+    print("  template  : %s" % (a.template_path or "(not found)"))
+    print("  generated : %s" % GENERATED)
+    for label, ents in tot.items():
+        if ents is None:
+            print("  %-9s: unavailable" % label)
+            continue
+        c = lane_counts(ents)
+        print("  %-9s: %d policies -> %s" % (
+            label, len(ents), " ".join("%s=%d" % (k, c[k]) for k in sorted(c))))
+    if a.template_ents is not None and a.gen_ents is not None:
+        tc, gc = a.template_counts, a.gen_counts
+        if tc != gc:
+            print("\nDRIFT - template and generated disagree per lane:")
+            for k in sorted(set(tc) | set(gc)):
+                if tc.get(k, 0) != gc.get(k, 0):
+                    print("  %-20s template=%-4d generated=%-4d  %s" % (
+                        k, tc.get(k, 0), gc.get(k, 0),
+                        "template ahead: no hot reload -> rebuild + restart to apply"
+                        if tc.get(k, 0) > gc.get(k, 0) else
+                        "generated ahead of template: stale build or hand-edited output"))
+            print("\n  This IS the measured 'I edited the policy and nothing changed' case:")
+            print("  experimental.policies is not hot-reloaded by the live daemon.")
+        else:
+            print("\nno lane-count drift between template and generated")
+    ents = a.gen_ents if a.gen_ents is not None else a.template_ents
+    if ents is None:
+        return 1
+    print("\nENTRIES (%d) from %s" % (
+        len(ents), "generated" if a.gen_ents is not None else "template"))
+    for e in ents:
+        marks = suspect(e)
+        print("  [%3d] %-17s %-6s %s" % (e["i"], e["lane"], e["effect"], e["pat"]))
+        for m in marks:
+            print("        ! %s" % m)
+    lanes = {}
+    for e in ents:
+        if e["effect"] != "deny":
+            lanes.setdefault(e["lane"], []).append(e)
+    order = [(l, v) for l, v in lanes.items() if any(x["effect"] == "allow" for x in v)]
+    if order:
+        print("\nORDER TRAPS (last-match-wins):")
+        for l, v in order:
+            print("  lane %s carries non-deny entries: %s" % (
+                l, ", ".join(x["pat"] for x in v)))
+    else:
+        print("\nno non-deny entries in any lane (deny-only layout holds)")
+    print("\nCoverage check - expected secret surfaces (tell, not assert):")
+    want = {"ssh": [".ssh"], "env family": [".env"], "secret_envs": ["secret_envs"],
+            "gh hosts": ["hosts.yml"], "auth.json": ["auth.json"],
+            "mcp-auth": ["mcp-auth"], "account.json": ["account.json"],
+            "opencode.db": ["opencode.db"], "generated config": ["opencode.json"],
+            "proc environ": ["proc"], "session stores": ["share/opencode"],
+            "engram": [".engram"]}
+    pats = " ".join(e["pat"] for e in ents)
+    for name, needles in want.items():
+        have = sorted({lane for e in ents for lane in [e["lane"]]
+                       if any(n in e["pat"] for n in needles)})
+        print("  %-18s %s" % (name, "/".join(have) if have else "ABSENT"))
+    print("  (ABSENT = no entry in this file; it does not prove the surface is open - "
+          "agent frontmatter denies are a separate layer, see --agent)")
+    return 0
+
+
+# ---------------------------------------------------------------- selftest
+CASES = [
+    ("read", "*/zzanchor", "/home/u/a/zzanchor", True, "end anchor at depth 3 (A3-A5)"),
+    ("read", "*/zzanchor", "a/b/zzanchor", True, "relative path containing / (A9)"),
+    ("read", "*/zzanchor", "/home/u/zzmid/x", False, "mid-path token (A10)"),
+    ("read", "*/zzanchor", "/home/u/zzanchor/child", False, "child of X (A11)"),
+    ("read", "*/zzanchor", "/home/u/zzanchor.local", False, "X.local (A6)"),
+    ("read", "*/zzanchor", "/home/u/.zzanchor", False, "dot-prefix X (A7)"),
+    ("read", "*/zzanchor/*", "/home/u/zzanchor/child", True, "sibling entry of trio"),
+    ("read", "*/zzanchor.*", "/home/u/zzanchor.local", True, "suffix entry of trio"),
+    ("read", "zzanchor", "/home/u/zzanchor", False, "bare token, no leading / (C3)"),
+    ("shell", "*printenv*", "grep printenv x", True, "shell = mention, not access"),
+    ("shell", "*/.ssh/*", "cat /home/u/.ssh/id_ed25519", True, "shell is not end-anchored"),
+    ("shell", "*/.ssh/*", "cat /home/u/ssh/id", False, "shell glob still needs the literal"),
+    ("shell", "*/.ssh/*", "cat ~/.ssh/id", True, "~ stays literal and still matches"),
+    ("edit", "*/session.log", "/home/u/.local/share/opencode/log/session.log", True, "path end anchor"),
+]
+
+
+def selftest(a):
+    bad = 0
+    for lane, pat, text, want, why_ in CASES:
+        got = bool(match(lane, pat, text))
+        ok = got == want
+        if not ok:
+            bad += 1
+        print("  %-5s %-4s %s   [%s]" % ("PASS" if ok else "FAIL", lane,
+                                         "%s vs %r -> %s" % (pat, text, want), why_))
+    print("\n%d/%d cases match the measured behaviour" % (len(CASES) - bad, len(CASES)))
+    print("These cases are the measurement transcript (B1/B4 §P2-A11), not a guess. "
+          "If a case flips, the emulator is wrong, not the platform.")
+    return 1 if bad else 0
+
+
+# ---------------------------------------------------------------- main
+def build(a):
+    a.template_path = a.template or find_template()
+    t = policies(a.template_path, "template")
+    g = policies(GENERATED, "generated")
+    a.template_ents, a.gen_ents = t, g
+    a.template_counts, a.gen_counts = lane_counts(t), lane_counts(g)
+    return a
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="oc-floors",
+        description="Attribute `Blocked by configuration policy` vetoes to the entry "
+                    "that caused them, and diff template vs generated policy.",
+        epilog="Exit 0 when --why matched something, 1 when nothing matched "
+               "(usable in pipelines).")
+    p.add_argument("--why", metavar="TEXT", help="raw command/path string to test")
+    p.add_argument("--list", action="store_true", help="per-lane counts + suspicious shapes")
+    p.add_argument("--selftest", action="store_true", help="check this emulator against "
+                                                           "the measured semantics")
+    p.add_argument("--template", help="override the template config.json path")
+    p.add_argument("--agent", help="agent name; its generated agent/<name>.md frontmatter "
+                                   "denies are evaluated too (Permission denied layer)")
+    p.add_argument("--agent-file", help="explicit path to an agent md (see --agent)")
+    a = p.parse_args()
+    if a.agent and not a.agent_file:
+        a.agent_file = os.path.join(os.path.dirname(GENERATED), "agent", a.agent + ".md")
+    else:
+        a.agent_file = a.agent_file or None
+    if not (a.why or a.list or a.selftest):
+        p.error("pick one of --why / --list / --selftest")
+    build(a)
+    if a.selftest:
+        return selftest(a)
+    if a.list:
+        return do_list(a)
+    return why(a)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:
+        warn("unexpected failure: %s: %s" % (type(exc).__name__, exc))
+        sys.exit(2)

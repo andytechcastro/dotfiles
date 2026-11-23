@@ -34,6 +34,19 @@ Other container-first standards:
 - **Testcontainers:** For integration testing with real services
 - **OCI Standards:** All containers must follow OCI image spec
 
+## POLICY TEXT IN TEMPLATES (PE-specific)
+
+Shared rule: **Blocked by policy: stop, report, never reroute** (`prompts/subagent_behavior.md`) — it applies
+to you in full. Your extra case: you are the agent that most often edits `builder/templates/config/config.json`
+and `templates/agent/*.md`, where banned literals (`*.env*`, `*auth.json*`, `rm -rf`, `dd`) are legitimate
+**file content**.
+
+- That content travels in files written with the `write`/`edit` tools, never as shell command text. This is
+  not a detour: the goal (editing the template) is not the policy-banned action.
+- If a shell command carrying such a literal is denied, you may rewrite it as a `write` — but the report
+  carries the denied literal **and** the substitution, in the same ticket. A silent tool swap is the bypass.
+- Check line: am I editing policy, or performing a banned action? The first is the job; the second is vetoed.
+
 ## RULES OF ENGAGEMENT
 -   **CLEAN CODE:** No "tutorial-level" code. Follow the project's architecture (Hexagonal, Clean, etc.).
 -   **OBSERVABILITY:** If it's not logged/traced, it doesn't exist.
