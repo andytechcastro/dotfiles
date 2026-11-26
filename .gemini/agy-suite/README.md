@@ -22,6 +22,9 @@ mode `600`, hash-checked by `verify.sh` with sandbox-ro `WARN`). Installs land i
 DRY_RUN=1 ./sync.sh   # rsync -n: shows the plan, writes NOTHING. Always dry-run first.
 ./sync.sh             # live install into ~/.gemini/config/plugins/ (F6+; nothing under ~/.gemini until then)
 ./verify.sh           # read-only: manifest drift (dist + installed), plugin.json parse, layout. Warnings OK pre-F4/F5.
+./sync-pi.sh          # Pi (homesrv) pipeline: preflight + backup + rsync fuentes + build REMOTO + ag arm64
+./sync-pi.sh --dry-run  # 7 pasos sin escribir nada (pasos 1-2 reales, rsync -n, show-plan 3/5/6)
+./sync-pi.sh --check    # solo verify remoto + certificación por versión → exit 0 / 3 / verify-rc
 ```
 
 Enable/disable is **agy-side** and never automated by `sync.sh`: state lives in
@@ -29,6 +32,31 @@ Enable/disable is **agy-side** and never automated by `sync.sh`: state lives in
 or the customizations UI (deep-links:
 `customization://opencode-suite` · `customization://opencode-personal` — formato
 SKILL.md §Step 4; verificación viva del toggle queda para el F0 re-run). `config.json`/global `mcp_config.json` are hard-refused in dist (see GUARD in `sync.sh`).
+
+### Sync a homesrv (Pi — `sync-pi.sh`)
+
+Pipeline de 7 pasos que replica el port en la Pi: preflight local (ssh BatchMode + validación
+SEC-07 del HOME remoto) → preflight de deps/espacio → backup `tar.gz`+sha256 en
+`~/backups/agy-sync/` (root exclusivo, nunca `~/backups/oc-sync`; prune keep=5) → `rsync -az
+--delete --delete-excluded` de las **fuentes** al **layout espejo** `~/agy/GEMINI.md` +
+`~/agy/agy-suite/` (obligatorio: el `sync.sh` remoto resuelve `../GEMINI.md`; roto el espejo,
+cada arranque de `ag` muere) → `build.sh && sync.sh && verify.sh` **en la Pi** bajo `bash -lc`
+(build.sh hornea rutas `$HOME` absolutas: el `dist/` de laptop no es input remoto legítimo) →
+cross-compile local `linux/arm64` del binario `ag`, deploy tmp+mv (evita ETXTBSY) a
+`~/agy/agy-suite/bin/ag/ag` + symlink `~/.local/bin/ag` (WARN y skip si existe apuntando a otra
+parte) → resumen con línea de certificación.
+
+- **Exit 3 = UNCERTIFIED**: sync y verify OK pero `agy --version` de la Pi ∉ tabla re-test
+  (p. ej. 1.5.13). El PASS del `verify.sh` remoto dice «confirmed active on agy 1.5.17» — es
+  texto hardcodeado, **no** certificación en la Pi. No se propaga como PASS.
+- **Certificar de verdad**: correr `./probe.sh` interactivo en la Pi (requiere login del owner,
+  F0 K3) y añadir la fila a la tabla de arriba; hasta entonces, operar con WARN.
+- **Rollback manual** (misma postura que `oc --sync`: sin auto-rollback): desde
+  `~/backups/agy-sync/agy-sync-<ts>.tar.gz` → `tar -tzf` + sidecar `.sha256` para verificar, y
+  extraer con `tar -C "$HOME" -xzf` sobre `~/.gemini`.
+- **`ag --sync`** (flag en `bin/ag/main.go`): delega en este script tras localizar la suite,
+  bajo su propio `flock` (`sync-pi.lock`); passthrough de `--dry-run`/`--check`, fail-closed.
+  Flags parciales (`--agents-only`) rechazados: el build del suite es monolítico.
 
 ## Drift model
 
@@ -90,8 +118,10 @@ the customizations UI). Repo sources stay; `dist/` is disposable.
 
 ## Extension points
 
-- **Remote sync (homesrv Pi)**: `AGY_SYNC_TARGET=host:path ./sync.sh` → refuses with exit 2 today.
-  Design: rsync-over-ssh to the Pi's `~/.gemini/config/plugins/`, same DRY_RUN + manifest contract.
+- **Remote sync (homesrv Pi)**: implementado como pipeline propio → **`./sync-pi.sh`** (ver
+  «Sync a homesrv» arriba). El punto de extensión `AGY_SYNC_TARGET=host:path ./sync.sh` sigue
+  cerrándose con exit 2 a propósito: el pipeline del Pi tiene backup-root, gates y layout
+  (`~/agy/`) propios que no pertenecen al sync local.
 - `probe.sh` — F0 checklist re-run once agy is authenticated; appends to `../../docs/evidence/agy-probes-live.md`.
 
 ## Agents staging (F2a) — TODO-LIVE

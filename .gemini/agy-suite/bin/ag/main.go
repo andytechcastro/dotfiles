@@ -54,6 +54,8 @@ type parsedArgs struct {
 	dryRun      bool
 	help        bool
 	version     bool
+	sync        bool     // --sync en argv[0]: delega en sync-pi.sh y nada más
+	syncArgs    []string // argv crudo tras --sync: va tal cual a sync-pi.sh
 	pass        []string
 	sawAgent    bool
 	sawModel    bool
@@ -63,14 +65,24 @@ type parsedArgs struct {
 // parseArgs escanea os.Args[1:] a mano: el paquete flag para en el primer
 // no-flag y dejaría "--profile x" como prompt de agy (silencioso, inaceptable).
 // Flags de ag: consumidas (no reenviadas). "--" termina el parseo y se reenvía
-// literal a agy.
+// literal a agy. Excepción --sync: solo válido como argv[0]; canibaliza el
+// resto del argv (crudo para sync-pi.sh, cero semántica de ag) y en cualquier
+// otra posición es error explícito, nunca un flag silencioso de agy.
 func parseArgs(argv []string) (*parsedArgs, error) {
 	a := &parsedArgs{pass: []string{}}
+	if len(argv) > 0 && argv[0] == "--sync" {
+		a.sync = true
+		a.syncArgs = append([]string{}, argv[1:]...)
+		return a, nil
+	}
 	for i := 0; i < len(argv); i++ {
 		tok := argv[i]
 		if tok == "--" {
 			a.pass = append(a.pass, argv[i:]...)
 			break
+		}
+		if tok == "--sync" {
+			return nil, errors.New("--sync debe ser el primer argumento de ag: tras él todo el argv va crudo a sync-pi.sh; en otra posición se reenviaría a agy")
 		}
 		switch {
 		case tok == "--profile":
@@ -485,8 +497,8 @@ func fatal(format string, args ...any) {
 	os.Exit(1)
 }
 
-func acquireLock(sd string, timeout time.Duration) *os.File {
-	path := filepath.Join(sd, "build.lock")
+func acquireLock(sd, name string, timeout time.Duration) *os.File {
+	path := filepath.Join(sd, name)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		fatal("no puedo abrir %s: %v", path, err)
@@ -498,15 +510,53 @@ func acquireLock(sd string, timeout time.Duration) *os.File {
 			return f
 		}
 		if !warned {
-			fmt.Fprintln(os.Stderr, "ag: otro ag tiene el lock — esperando…")
+			fmt.Fprintf(os.Stderr, "ag: otro proceso tiene %s — esperando…\n", name)
 			warned = true
 		}
 		if time.Now().After(deadline) {
 			f.Close()
-			fatal("timeout de lock (%s) — otro ag colgado; revisa: pgrep -a ag", timeout)
+			fatal("timeout de lock %s (%s) — otro ag colgado; revisa: pgrep -a ag", name, timeout)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// syncLockTimeout: el sync a la Pi es preflight + backup + rsync + build
+// REMOTO por ssh; los 120 s del build.lock local no cubren ventanas de red
+// lentas ⇒ lock propio con 5 min.
+const syncLockTimeout = 5 * time.Minute
+
+// runSyncPi delega en <suite>/sync-pi.sh (pipeline del PE: port a homesrv).
+// Cero build.sh/sync.sh local, cero perfiles, cero launch de agy: la ruta
+// --sync termina aquí. Fail-closed si el script no existe (el flag puede ir
+// por delante del merge del pipeline). El exit code del script se propaga TAL
+// CUAL (0 OK · 3 UNCERTIFIED · otros = fallo).
+func runSyncPi(root, sd string, args []string) int {
+	script := filepath.Join(root, "sync-pi.sh")
+	if st, err := os.Stat(script); err != nil || st.IsDir() {
+		fmt.Fprintf(os.Stderr, "ag: sync-pi.sh no encontrado bajo %s (¿suite sin el pipeline del PE?)\n", root)
+		return 1
+	}
+	lf := acquireLock(sd, "sync-pi.lock", syncLockTimeout)
+	defer lf.Close()
+	// Mismo patrón que runScript: ag sobrevive a la señal para propagar el
+	// exit code del hijo (lock liberado limpio, status fiel para el caller).
+	signal.Ignore(os.Interrupt, syscall.SIGTERM)
+	defer signal.Reset(os.Interrupt, syscall.SIGTERM)
+	cmd := exec.Command("bash", append([]string{script}, args...)...)
+	cmd.Dir = root
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				fmt.Fprintln(os.Stderr, "ag: sync-pi.sh interrumpido por señal — sync remoto posiblemente incompleto")
+			}
+			return ee.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "ag: no puedo ejecutar %s: %v\n", script, err)
+		return 1
+	}
+	return 0
 }
 
 // runScript ejecuta un script del suite con stdio heredado. Durante la
@@ -671,9 +721,12 @@ USO
   ag --build                         solo build.sh + sync.sh, sin lanzar
   ag --check                         estado (suite/manifest/agy/perfiles), sin lanzar
   ag --dry-run [args]                sync con DRY_RUN=1 + imprime el argv agy final
+  ag --sync [--dry-run|--check]      → sync-pi.sh (port a homesrv Pi); args van
+                                     crudos al script, exit propagado (3=UNCERTIFIED)
 
 FLAGS DE AG (consumidas, nunca reenviadas)
   --profile X  --no-rebuild  --build  --check  --dry-run  -h|--help  --version
+  --sync       solo como primer arg; el resto del argv NO se parsea (es de sync-pi.sh)
 
 INYECCIÓN (replica de la antigua agy() zsh)
   primer arg agy ∈ {acp|agent|agents|changelog|help|install|mcp|mic-serve|
@@ -724,6 +777,12 @@ func run() {
 	}
 	seedSidecar(sd, root)
 
+	// Ruta --sync: delegación pura en sync-pi.sh bajo su propio flock. No
+	// carga perfiles, no busca agy, no toca build.sh/sync.sh locales.
+	if a.sync {
+		os.Exit(runSyncPi(root, sd, a.syncArgs))
+	}
+
 	agyPath, err := exec.LookPath("agy")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ag: agy no encontrado en PATH (esperado: /usr/bin/agy)")
@@ -741,7 +800,7 @@ func run() {
 	checkAgyVersion(sd, agyPath, a.dryRun)
 
 	if a.buildOnly || !a.noRebuild {
-		lf := acquireLock(sd, lockTimeout)
+		lf := acquireLock(sd, "build.lock", lockTimeout)
 		if a.dryRun {
 			fmt.Fprintln(os.Stderr, "ag: dry-run: omito ./build.sh; sync con DRY_RUN=1 (plan visible, cero escrituras)")
 			if rc := runScript(root, "./sync.sh", []string{"DRY_RUN=1"}); rc != 0 {

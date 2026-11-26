@@ -459,3 +459,163 @@ func TestRealProfilesFile(t *testing.T) {
 		}
 	}
 }
+
+// --- flag --sync (delegación delgada en sync-pi.sh) --------------------------
+
+func TestParseArgsSync(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		argv         []string
+		wantSync     bool
+		wantSyncArgs []string
+		wantPass     []string
+		wantErr      bool
+	}{
+		{
+			name:     "sync primero sin args",
+			argv:     []string{"--sync"},
+			wantSync: true,
+		},
+		{
+			name:         "sync con dry-run va crudo al script",
+			argv:         []string{"--sync", "--dry-run"},
+			wantSync:     true,
+			wantSyncArgs: []string{"--dry-run"},
+		},
+		{
+			name:         "sync con check y pseudo-flags ag: todo crudo",
+			argv:         []string{"--sync", "--check", "extra", "--profile", "x"},
+			wantSync:     true,
+			wantSyncArgs: []string{"--check", "extra", "--profile", "x"},
+		},
+		{
+			name:         "segundo sync es arg del script, no flag ag",
+			argv:         []string{"--sync", "--sync"},
+			wantSync:     true,
+			wantSyncArgs: []string{"--sync"},
+		},
+		{
+			name:    "sync en segunda posicion error",
+			argv:    []string{"prompt", "--sync"},
+			wantErr: true,
+		},
+		{
+			name:    "sync tras profile error",
+			argv:    []string{"--profile", "flash", "--sync"},
+			wantErr: true,
+		},
+		{
+			name:    "sync tras no-rebuild error",
+			argv:    []string{"--no-rebuild", "--sync"},
+			wantErr: true,
+		},
+		{
+			name:     "sync tras doble guion pasa literal a agy",
+			argv:     []string{"--", "--sync"},
+			wantPass: []string{"--", "--sync"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseArgs(tc.argv)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseArgs(%v) queria error, got ok", tc.argv)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseArgs(%v): %v", tc.argv, err)
+			}
+			if got.sync != tc.wantSync {
+				t.Errorf("sync = %v, want %v", got.sync, tc.wantSync)
+			}
+			if len(got.syncArgs) != len(tc.wantSyncArgs) {
+				t.Fatalf("syncArgs = %q, want %q", got.syncArgs, tc.wantSyncArgs)
+			}
+			for i := range got.syncArgs {
+				if got.syncArgs[i] != tc.wantSyncArgs[i] {
+					t.Fatalf("syncArgs = %q, want %q", got.syncArgs, tc.wantSyncArgs)
+				}
+			}
+			if len(got.pass) != len(tc.wantPass) {
+				t.Fatalf("pass = %q, want %q", got.pass, tc.wantPass)
+			}
+		})
+	}
+	// Modo sync: las flags ag NO se interpretan (dryRun/checkOnly/perfil a cero).
+	g, err := parseArgs([]string{"--sync", "--dry-run", "--check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.dryRun || g.checkOnly || g.profileName != "" {
+		t.Errorf("modo sync interpreto flags ag: %+v", g)
+	}
+}
+
+// runSyncPi usa signal.Ignore/Reset a nivel de proceso ⇒ tests SECUENCIALES
+// (sin t.Parallel) para no interferir entre sí.
+func TestRunSyncPi(t *testing.T) {
+	cases := []struct {
+		name string
+		code string // exit del script fake (string: cero conversiones)
+		want int
+	}{
+		{"propaga 0", "0", 0},
+		{"propaga 3 (UNCERTIFIED)", "3", 3},
+		{"propaga 7 (otro fallo)", "7", 7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			root := filepath.Join(dir, "suite")
+			sd := filepath.Join(dir, "state")
+			if err := os.MkdirAll(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(sd, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			got := filepath.Join(dir, "invoked.txt")
+			body := "#!/usr/bin/env bash\n" +
+				"printf '%s\\n' \"$*\" \"$PWD\" > '" + got + "'\n" +
+				"exit " + tc.code + "\n"
+			if err := os.WriteFile(filepath.Join(root, "sync-pi.sh"), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if rc := runSyncPi(root, sd, []string{"--dry-run", "x"}); rc != tc.want {
+				t.Errorf("runSyncPi rc = %d, want %d", rc, tc.want)
+			}
+			// Args crudos + cwd: el script recibio "--dry-run x" y $PWD == root.
+			b, err := os.ReadFile(got)
+			if err != nil {
+				t.Fatalf("el script fake no recibio la llamada: %v", err)
+			}
+			wantLine := "--dry-run x\n" + root + "\n"
+			if string(b) != wantLine {
+				t.Errorf("argv/cwd del script = %q, want %q", string(b), wantLine)
+			}
+			// Lock propio: sync-pi.lock creado; build.lock jamas tocado.
+			if _, err := os.Stat(filepath.Join(sd, "sync-pi.lock")); err != nil {
+				t.Errorf("falta sync-pi.lock en %s: %v", sd, err)
+			}
+			if _, err := os.Stat(filepath.Join(sd, "build.lock")); !os.IsNotExist(err) {
+				t.Errorf("--sync no debe tocar build.lock (err=%v)", err)
+			}
+		})
+	}
+	t.Run("script ausente fail-closed exit 1", func(t *testing.T) {
+		dir := t.TempDir()
+		sd := filepath.Join(dir, "state")
+		if err := os.MkdirAll(sd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if rc := runSyncPi(filepath.Join(dir, "suite"), sd, nil); rc != 1 {
+			t.Errorf("rc = %d, want 1 (fail-closed, sin crear nada)", rc)
+		}
+		if _, err := os.Stat(filepath.Join(sd, "sync-pi.lock")); !os.IsNotExist(err) {
+			t.Errorf("fail-closed no debe tomar lock (err=%v)", err)
+		}
+	})
+}
