@@ -433,10 +433,10 @@ func TestRealProfilesFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pf.DefaultProfile != "default" {
-		t.Errorf("default_profile = %q, want default", pf.DefaultProfile)
+	if pf.DefaultProfile != "flash" {
+		t.Errorf("default_profile = %q, want flash", pf.DefaultProfile)
 	}
-	for _, name := range []string{"default", "flash"} {
+	for _, name := range []string{"optimus", "flash"} {
 		d, err := pf.get(name)
 		if err != nil {
 			t.Fatalf("perfil %q: %v", name, err)
@@ -445,8 +445,8 @@ func TestRealProfilesFile(t *testing.T) {
 			t.Errorf("%s: agent = %q, want commander", name, d.Agent)
 		}
 	}
-	if d, _ := pf.get("default"); d.Model != "" {
-		t.Errorf("default debe NO pasar --model, got %q", d.Model)
+	if d, _ := pf.get("optimus"); d.Model != "" {
+		t.Errorf("optimus debe NO pasar --model, got %q", d.Model)
 	}
 	// spec B': el perfil flash usa la KEYWORD, no el id literal.
 	d, _ := pf.get("flash")

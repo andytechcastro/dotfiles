@@ -1,7 +1,7 @@
 {
   "default_profile": "flash",
   "profiles": {
-    "default": {
+    "optimus": {
       "agent": "commander",
       "model": ""
     },

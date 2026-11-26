@@ -339,7 +339,9 @@ ag --plugin x             # -- termina el parseo de ag; literal a agy
 ag --check / --dry-run / --no-rebuild / --build / --version / --help
 ```
 
-Semántica de inyección: perfil `default` = **no pasa `--model`** (cadena vacía);
+Semántica de inyección: perfil `optimus` = **no pasa `--model`** (cadena vacía;
+el nombre viejo `default` se retiró por confuso — NO es el perfil por defecto de
+arranque, ese es `flash`);
 `flash` = keyword de tier `"flash"` en las 15 claves + `model` global — resuelta al
 launch contra el catálogo vivo de `agy models` (formato medido 2026-11-26: TSV
 `id\tdisplay` por línea, ~1.6 s ⇒ caché `$XDG_STATE_HOME/agy-port/flash-resolved.txt`
