@@ -44,10 +44,28 @@ audit log.
 
 | Path | Mode | Purpose |
 |---|---|---|
-| `$HOME/Library/Caches/secrets-guard/guard.sock` | 0600 (dir 0700) | HTTP/1.1 unix socket |
-| `$HOME/Library/Caches/secrets-guard/guard.pid` | 0600 | PID of serving daemon |
-| `$HOME/Library/Application Support/secrets-guard/pepper` | 0600 | 32 random bytes, hex-encoded; auto-created on first run |
-| `$HOME/Library/Logs/secrets-guard/audit.jsonl` | 0600 | append-only; pattern names + placeholders, **never secret values** |
+| Path | Mode | Purpose |
+|---|---|---|
+| `$XDG_RUNTIME_DIR/secrets-guard/guard.sock` (Linux) | 0600 (dir chmod **0700 before bind**) | HTTP/1.1 unix socket, primary |
+| `$HOME/.cache/secrets-guard/guard.sock` | 0600 (dir 0700) | persistent socket used when XDG is absent, over `sun_path` (>107), or unbindable |
+| `$HOME/.local/state/secrets-guard/guard.pid` | 0600 | PID of serving daemon |
+| `$HOME/.local/state/secrets-guard/pepper` | 0600 | 32 random bytes, hex-encoded; auto-created on first run |
+| `$HOME/.local/state/secrets-guard/audit.jsonl` | 0600 | append-only; pattern names + placeholders, **never secret values** |
+| `$HOME/Library/{Caches,Application Support,Logs}/secrets-guard/…` | as above | **non-Linux (macOS) layout, unchanged** |
+
+**Environment contract (single source of truth — the client shim MUST re-read these, never hardcode a path):**
+
+| Var | Effect |
+|---|---|
+| `SECRETS_GUARD_SOCK` | socket path outright; disables the fallback |
+| `SECRETS_GUARD_STATE` | state dir for pepper + audit + pid |
+| `SECRETS_GUARD_FILES` | colon- **or** comma-separated seed files; unset/empty → the plural dotfile in `$HOME` (`DefaultSeedFile`) |
+| `SECRETS_GUARD_MODE` | shim side only: `off` \| `open` (default) \| `strict` |
+
+Seed provenance is deliberately observable now: startup logs `seeds: N literal(s) loaded (environ=…, seed-file=…)`, a missing seed file logs `seeds=0: no seed file at …`, and `GET /v1/health` returns `seeds` (count only, never values). **The `environ` half is whatever the daemon's PARENT process carries** — the shim spawns it detached, so a systemd unit must set `Environment=` explicitly if it owns the daemon; do not assume an interactive shell's exports are visible.
+
+**Accepted residual (peer identity, not implemented by owner decision):** the daemon does not attest the connecting process (`SO_PEERCRED`), so `session` and `tool` are self-declared claims in the request body and the reveal allowlist is only as trustworthy as the socket's 0600/0700 file permissions. Any process running as the same uid can therefore ask for plaintext — and any such process can already read the seed file directly, which is why this is accepted rather than mitigated: the daemon's job is LLM-egress redaction, not local forensics.
+
 | `…audit.jsonl.1 … .5` | 0600 | rotated generations (see Audit rotation) |
 
 At startup every seeded file (`SECRETS_GUARD_FILES`, default

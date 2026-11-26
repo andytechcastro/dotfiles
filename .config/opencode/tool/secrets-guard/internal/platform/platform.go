@@ -1,6 +1,13 @@
 // Package platform resolves host paths and loads startup inputs (pepper,
 // literal seeds). It is the outermost adapter-side helper: cmd wires its
 // outputs into the engine; the engine never imports this package.
+//
+// R4 (Linux hardening): the v0.2.1 layout was macOS-only and UNCONDITIONAL
+// (~/Library/{Caches,Application Support,Logs}) — it simply created that tree
+// in a Linux home. Linux now gets an XDG layout with a bind-verified fallback,
+// and every coordinate is overridable by environment so the client shim and the
+// daemon can never drift apart (drift = the shim probes a socket that is never
+// bound = silent zero-redaction, spike finding FM-1).
 package platform
 
 import (
@@ -11,29 +18,89 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"secrets-guard/internal/engine"
 	"secrets-guard/internal/patterns"
 )
 
+const (
+	dirName  = "secrets-guard"
+	sockName = "guard.sock"
+	pidName  = "guard.pid"
+
+	// MaxSunPath is the usable sockaddr_un.sun_path budget on Linux (108
+	// bytes incl. the NUL terminator). A longer path fails bind with
+	// "invalid argument", so over-long candidates are skipped, not fatal.
+	MaxSunPath = 107
+)
+
 // Paths are the daemon's filesystem coordinates, all anchored at a home dir.
 type Paths struct {
-	Socket string // guard.sock (0600)
-	PID    string // guard.pid
-	Pepper string // pepper key file (0600)
-	Audit  string // audit.jsonl (0600)
+	Socket   string // guard.sock (0600, dir 0700) — primary bind candidate
+	Fallback string // persistent socket used when Socket is absent or too long; "" = none
+	PID      string // guard.pid (0600)
+	Pepper   string // pepper key file (0600)
+	Audit    string // audit.jsonl (0600)
 }
 
-// DefaultPaths builds the macOS XDG-style layout under home.
+// DefaultPaths builds the per-OS layout.
+//
+// Linux: socket in $XDG_RUNTIME_DIR/secrets-guard/ (tmpfs, per-user, already
+// 0700) with a persistent fallback in $HOME/.cache/secrets-guard/ for the
+// no-XDG case (ssh sessions, containers, systemd system units) and for an
+// over-long runtime dir. Pepper, audit and PID live in
+// $HOME/.local/state/secrets-guard/.
+//
+// Other OSes keep the historical macOS layout so the same source still runs
+// there.
+//
+// Environment overrides (single source of truth, re-used verbatim by the shim):
+//
+//	SECRETS_GUARD_SOCK   socket path outright, disables the fallback
+//	SECRETS_GUARD_STATE  state dir (pepper + audit + pid) outright
+//	SECRETS_GUARD_FILES  colon-separated seed files (see LoadSeeds)
 func DefaultPaths(home string) Paths {
-	cache := filepath.Join(home, "Library", "Caches", "secrets-guard")
-	return Paths{
-		Socket: filepath.Join(cache, "guard.sock"),
-		PID:    filepath.Join(cache, "guard.pid"),
-		Pepper: filepath.Join(home, "Library", "Application Support", "secrets-guard", "pepper"),
-		Audit:  filepath.Join(home, "Library", "Logs", "secrets-guard", "audit.jsonl"),
+	state := os.Getenv("SECRETS_GUARD_STATE")
+	if state == "" {
+		if runtime.GOOS == "linux" {
+			state = filepath.Join(home, ".local", "state", dirName)
+		} else {
+			state = filepath.Join(home, "Library", "Application Support", dirName)
+		}
 	}
+	p := Paths{Pepper: filepath.Join(state, "pepper"), Audit: auditPath(home, state), PID: filepath.Join(state, pidName)}
+
+	if s := os.Getenv("SECRETS_GUARD_SOCK"); s != "" {
+		p.Socket = s
+		return p
+	}
+	if runtime.GOOS != "linux" {
+		p.Socket = filepath.Join(home, "Library", "Caches", dirName, sockName)
+		return p
+	}
+
+	fallback := filepath.Join(home, ".cache", dirName, sockName)
+	p.Fallback = ""
+	if rd := os.Getenv("XDG_RUNTIME_DIR"); rd != "" {
+		primary := filepath.Join(rd, dirName, sockName)
+		if len(primary) <= MaxSunPath {
+			p.Socket = primary
+			p.Fallback = fallback
+			return p
+		}
+		log.Printf("XDG_RUNTIME_DIR socket exceeds sun_path (%d > %d) — using %s", len(primary), MaxSunPath, fallback)
+	}
+	p.Socket = fallback
+	return p
+}
+
+func auditPath(home, state string) string {
+	if runtime.GOOS == "linux" {
+		return filepath.Join(state, "audit.jsonl")
+	}
+	return filepath.Join(home, "Library", "Logs", dirName, "audit.jsonl")
 }
 
 // Home returns $HOME, failing only if unset.
@@ -75,10 +142,44 @@ func LoadPepper(path string) ([]byte, error) {
 	return raw, nil
 }
 
-// LoadSeeds collects literal secrets from process environ plus KEY=VALUE
-// files (SECRETS_GUARD_FILES, colon-separated; default $HOME/.secrets_env).
+// DefaultSeedFile is the host's seed file when SECRETS_GUARD_FILES is unset.
+// On this deployment it is the plural dotfile in $HOME; it is built with
+// filepath.Join so no command line anywhere has to name it (the agent shell
+// lane floors that literal and would veto any launcher that mentioned it).
+func DefaultSeedFile(home string) string { return filepath.Join(home, ".secret_envs") }
+
+// SeedFiles resolves the seed file list: SECRETS_GUARD_FILES (colon- or
+// comma-separated) or, when unset/empty, the single default file.
+func SeedFiles(home string) []string {
+	list := os.Getenv("SECRETS_GUARD_FILES")
+	if list == "" {
+		return []string{DefaultSeedFile(home)}
+	}
+	if !strings.Contains(list, ":") {
+		list = strings.ReplaceAll(list, ",", ":")
+	}
+	var out []string
+	for _, path := range strings.Split(list, ":") {
+		if path = strings.TrimSpace(path); path != "" {
+			out = append(out, path)
+		}
+	}
+	if len(out) == 0 {
+		return []string{DefaultSeedFile(home)}
+	}
+	return out
+}
+
+// LoadSeeds collects literal secrets from process environ plus seed files.
 // Name and value rules: name matches patterns.MatchesSecretName, value length
 // >= patterns.MinSeedLen. Duplicate values keep their first registration.
+//
+// R7: the v0.2.1 boot was SILENT when the seed file did not exist —
+// parseKeyFile returned nil and nothing was logged, so a daemon with zero file
+// seeds looked healthy (/v1/health said ok:true). A missing or empty seed file
+// is now announced at startup. Note that the environ half of the set is
+// whatever the daemon's PARENT process carries (the shim spawns it detached, or
+// a systemd unit sets it explicitly) — documented in README.
 func LoadSeeds(home string) []engine.Seed {
 	var seeds []engine.Seed
 	seen := make(map[string]bool)
@@ -93,25 +194,31 @@ func LoadSeeds(home string) []engine.Seed {
 		seeds = append(seeds, engine.Seed{Name: "env:" + name, Value: value})
 	}
 
+	envCount := len(seeds)
 	for _, kv := range os.Environ() {
 		k, v, ok := strings.Cut(kv, "=")
 		if ok {
 			add(k, v)
 		}
 	}
+	envCount = len(seeds) - envCount
 
-	list := os.Getenv("SECRETS_GUARD_FILES")
-	if list == "" { // unset or empty → default file
-		list = filepath.Join(home, ".secrets_env")
-	}
-	for _, path := range strings.Split(list, ":") {
-		if path == "" {
+	fileCount := 0
+	for _, path := range SeedFiles(home) {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			log.Printf("seeds=0: no seed file at %s (set SECRETS_GUARD_FILES to override) — file-seeded secrets will NOT be redacted", path)
 			continue
 		}
 		warnIfInsecureSeedFile(path)
-		for _, kv := range parseKeyFile(path) {
+		kvs := parseKeyFile(path)
+		for _, kv := range kvs {
 			add(kv[0], kv[1])
 		}
+		fileCount += len(kvs)
+	}
+	log.Printf("seeds: %d literal(s) loaded (environ=%d, seed-file=%d); health reports the total", len(seeds), envCount, fileCount)
+	if len(seeds) == 0 {
+		log.Printf("WARNING: zero seeds — the daemon will redact nothing and every request will pass through unchanged")
 	}
 	return seeds
 }

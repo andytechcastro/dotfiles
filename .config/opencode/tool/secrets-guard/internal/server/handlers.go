@@ -40,6 +40,7 @@ func NewHandler(eng *engine.Engine, st *store.Store, denier DenialAuditor, versi
 			OK:      true,
 			Version: version,
 			Store:   st.Len(),
+			Seeds:   eng.SeedCount(),
 		})
 	})
 	mux.HandleFunc("POST /v1/redact", func(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +101,10 @@ type healthResponse struct {
 	OK      bool   `json:"ok"`
 	Version string `json:"version"`
 	Store   int    `json:"store"`
+	// Seeds is the loaded literal-seed count (R7). Count only — never names,
+	// never values. A daemon with Seeds==0 redacts nothing, and that used to be
+	// invisible.
+	Seeds int `json:"seeds"`
 }
 
 type redactRequest struct {

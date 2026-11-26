@@ -57,8 +57,13 @@ func usage() {
 
 commands:
   serve     start the redaction daemon (unix socket, foreground)
-  health    ping the running daemon's /v1/health, print JSON
+  health    ping the running daemon's /v1/health, print JSON, exit 0/1
   version   print version and exit
+
+environment (shared contract with the client shim — see README):
+  SECRETS_GUARD_SOCK    socket path override (disables the fallback)
+  SECRETS_GUARD_STATE   state dir for pepper + audit + pid
+  SECRETS_GUARD_FILES   colon- or comma-separated seed files
 `)
 }
 
@@ -88,12 +93,13 @@ func runServe() error {
 	defer stop()
 
 	err = server.Run(ctx, server.Config{
-		Eng:        eng,
-		Store:      st,
-		Audit:      aw,
-		Version:    version.Version,
-		SocketPath: paths.Socket,
-		PIDPath:    paths.PID,
+		Eng:            eng,
+		Store:          st,
+		Audit:          aw,
+		Version:        version.Version,
+		SocketPath:     paths.Socket,
+		SocketFallback: paths.Fallback,
+		PIDPath:        paths.PID,
 	})
 	if errors.Is(err, server.ErrAlreadyRunning) {
 		fmt.Println("already running")
@@ -102,20 +108,32 @@ func runServe() error {
 	return err
 }
 
+// runHealth probes every bind candidate, because the daemon may have had to
+// fall back to the persistent socket (long XDG_RUNTIME_DIR, container with no
+// runtime dir). Probing only the primary would report "no such file" for a
+// daemon that is in fact serving.
 func runHealth() error {
 	home, err := platform.Home()
 	if err != nil {
 		return err
 	}
 	paths := platform.DefaultPaths(home)
-	status, body, err := server.Health(context.Background(), paths.Socket)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "health check failed: %v\n", err)
-		os.Exit(1)
+	for _, sock := range []string{paths.Socket, paths.Fallback} {
+		if sock == "" {
+			continue
+		}
+		status, body, err := server.Health(context.Background(), sock)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "health check failed on %s: %v\n", sock, err)
+			continue
+		}
+		os.Stdout.Write(body)
+		if status != 200 {
+			os.Exit(1)
+		}
+		return nil
 	}
-	os.Stdout.Write(body)
-	if status != 200 {
-		os.Exit(1)
-	}
+	fmt.Fprintln(os.Stderr, "health check failed: no daemon reachable on any candidate")
+	os.Exit(1)
 	return nil
 }

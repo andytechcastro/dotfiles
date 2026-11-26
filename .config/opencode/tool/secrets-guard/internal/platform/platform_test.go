@@ -144,7 +144,7 @@ SEEDTEST_PLAINVAR=ignored-name-does-not-match-regex
 
 func TestLoadSeedsDefaultFile(t *testing.T) {
 	home := t.TempDir()
-	def := filepath.Join(home, ".secrets_env")
+	def := DefaultSeedFile(home) // tracks the production default by construction (R7)
 	if err := os.WriteFile(def, []byte("SEEDTEST_DEFAULT_API=default-file-value-0123456789ab\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
