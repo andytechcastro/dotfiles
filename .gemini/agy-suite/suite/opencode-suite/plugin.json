@@ -1,0 +1,6 @@
+{
+  "name": "opencode-suite",
+  "displayName": "OpenCode Technical Suite",
+  "description": "Technical OpenCode roster: Commander orchestrator (mainAgent) + 7 hidden technical subagents (PE, go/python/frontend/qa/security/doc architects), platform skills, safety/audit hooks and MCP servers.",
+  "version": "0.3.0"
+}

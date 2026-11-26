@@ -1,0 +1,6 @@
+{
+  "name": "opencode-personal",
+  "displayName": "OpenCode Personal Roster",
+  "description": "Personal OpenCode roster (finanzas, life, coach, chef, barista, habitos, organiza) ported to Antigravity CLI. Notes-scoped, shell-denied.",
+  "version": "0.2.0"
+}

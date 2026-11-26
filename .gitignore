@@ -252,9 +252,23 @@ docs/
 # Engram project pin (.engram/config.json) — local project metadata, never commit
 .engram/
 
-# agy port build output (regenerable via antigravity/build.sh)
-antigravity/dist/
+# Antigravity / Gemini CLI — strict whitelist (never commit runtime/OAuth/MCP secrets)
+.gemini/*
+!.gemini/GEMINI.md
+!.gemini/agy-suite/
+.gemini/agy-suite/dist/
+.gemini/agy-suite/dist.stage/
+.gemini/agy-suite/dotagents/
 
-# agy port F8: generated .agents stage + workspace-root distribution target
-antigravity/dotagents/
+# Antigravity external credential/audit stores
+.config/antigravity/
+.antigravity-cli/
+.agy-audit/
+**/plugin-secrets.json
+**/credential-user-scope
+
+# agy port F8 workspace-root distribution target (retired, keep ignored)
 .agents/
+
+# Python bytecode
+__pycache__/
