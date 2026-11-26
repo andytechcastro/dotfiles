@@ -319,12 +319,13 @@ el system prompt (`.agents/skills/` + `~/.gemini/config/plugins/opencode-suite/s
 2. `~/.gemini/config/agents/` (pasada aditiva de los **15 agentes** desde `dotagents/agents/`, sin `--delete`, validada por `verify.sh`).
 3. `~/.gemini/GEMINI.md` (desde `../GEMINI.md`, mode `600`, con WARN explícito si `~/.gemini` es read-only en sandbox).
 
-### Modelo de visibilidad y modelos (`agy-cmd-20261126`)
-- **`commander`** (`mainAgent: true`, `subagent: false`, `inheritMcp: true`): orquestador puro (**sin** `edit_file`/`write_file`). Es el agente por defecto vía la función `agy()` en `.zshrc` (`agy --agent commander`, pasando subcomandos como `plugin`/`agent`/`models`/`acp` intactos).
-- **7 subagentes técnicos** (`mainAgent: false`, `subagent: true`, `inheritMcp: true`): ocultos en `/agents` y `agy agent`; invocados solo por `commander` vía `invoke_subagent`:
-  - `go-architect`, `python-architect`, `frontend-architect`, `security-architect` → `model: inherit` (heredan el modelo fuerte activo de `commander`).
+### Modelo de visibilidad y modelos (`agy-cmd-20261126`, corregido por medicion 2026-11-26)
+- **`commander`** (`mainAgent: true`, `subagent: false`, `inheritMcp: true`): orquestador puro (**sin** `edit_file`/`write_file`). Es el agente por defecto del launcher `ag` (`agy --agent commander`; los subcomandos `plugin`/`agent`/`models`/`acp` pasan intactos). La antigua función `agy()` de `.zshrc` fue retirada — `ag` es la capa única.
+- **7 subagentes técnicos** (`mainAgent: false`, `subagent: true`, `inheritMcp: true`): **visibles** en `/agents` y `agy agent` por diseño — `sync.sh` los publica como agentes GLOBAles (F8b) para que el commander los vea desde cualquier cwd; `mainAgent: false` NO los oculta en agy 1.5.17 (medido: `agy agent` lista los 15). El flujo previsto sigue siendo la invocación del commander vía `invoke_subagent`:
+  - `go-architect`, `python-architect`, `frontend-architect`, `security-architect` → `model: inherit` (heredan el modelo de la sesión llamante cuando van por `invoke_subagent`).
   - `pe`, `qa-architect`, `doc-architect` → `model: flash` (escalables a `inherit`/`pro` puntualmente en `invoke_subagent`).
-- **7 agentes personales** (`mainAgent: true`, `subagent: false`, `inheritMcp: false`): visibles en `/agents`, sellados sin shell ni MCPs técnicos, sin tocar modelos.
+- **7 agentes personales** (`mainAgent: true`, `subagent: false`, `inheritMcp: false`): visibles en `/agents`, sellados sin shell ni MCPs técnicos, sin `model:` en frontmatter.
+- ⚠ **El modelo es un eje independiente de la sesión**: cambiar de agente intra-sesión con `/agents` NO re-resuelve el modelo (ni el `model:` del frontmatter ni el roster del perfil — el frontmatter `model:` solo aplica a subagentes vía `invoke_subagent`, y `--model` CLI gana a todo, medido). Para agente+modelo correctos, relánzalo: `ag --profile optimus --agent chef "…"` (el perfil inyecta `--model gemini-4-neon` al launch).
 
 ## Global agents (F8b) — `~/.gemini/config/agents/`
 
