@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +19,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +29,9 @@ import (
 
 const agVersion = "0.1.0"
 const lockTimeout = 120 * time.Second
+
+// modelsTimeout acota el catálogo vivo de `agy models` (medido ~1.6 s).
+const modelsTimeout = 10 * time.Second
 
 // agySubcommands espeja la tabla de la antigua agy() de ~/.zshrc (borrada
 // 2026-11-26, agy-cmd-20261126). Si el primer argumento agy es un verbo, ag
@@ -227,25 +233,165 @@ func (f *profilesFile) get(name string) (*profileDef, error) {
 	return d, nil
 }
 
-// buildArgv compone el argv final de agy (sin argv[0]).
-func buildArgv(a *parsedArgs, def *profileDef) []string {
+// buildArgv compone el argv final de agy (sin argv[0]). model es el valor
+// EFECTIVO ya resuelto (keyword "flash" → id de catálogo vía resolveModelValue;
+// "" ⇒ no inyectar --model). Subcomando o --model explícito del usuario ⇒
+// cero inyección de modelo (la resolución ni se dispara en esos casos).
+func buildArgv(a *parsedArgs, def *profileDef, model string) []string {
 	out := make([]string, 0, len(a.pass)+4)
 	if len(a.pass) > 0 && agySubcommands[a.pass[0]] {
 		return append(out, a.pass...)
 	}
-	agent := a.agentVal
-	if agent == "" {
-		agent = def.Agent
-	}
 	if !a.sawAgent && def.Agent != "" {
 		out = append(out, "--agent", def.Agent)
 	}
-	if !a.sawModel {
-		if m := def.modelFor(agent); m != "" {
-			out = append(out, "--model", m)
-		}
+	if !a.sawModel && model != "" {
+		out = append(out, "--model", model)
 	}
 	return append(out, a.pass...)
+}
+
+// --- keyword de tier "flash" (spec B', resuelta contra el catálogo vivo) -----
+//
+// Formato REAL de `agy models` (medido 2026-11-26, agy 1.5.17): una línea por
+// modelo con forma TSV "<id>\t<display name>", p.ej.
+// "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)". La línea
+// "Fetching available models..." va por STDERR y no contamina stdout.
+// Coste medido: ~1.6 s por invocación ⇒ caché sidecar flash-resolved.txt
+// keyed por la salida de `agy --version` (invalidación natural en upgrade).
+var (
+	validIDRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	flashFamRe = regexp.MustCompile(`^gemini-([0-9]+)\.([0-9]+)-flash(?:-(low|medium|high))?$`)
+)
+
+type modelValueKind int
+
+const (
+	mvNone modelValueKind = iota
+	mvLiteral
+	mvFlash
+)
+
+// classifyModelValue: ""/null/ausente → mvNone (no pasar --model). "flash" →
+// mvFlash (resolver). Forma de id agy (minúsculas, charset de id, con "-") →
+// mvLiteral (passthrough: los ids concretos siguen válidos). Cualquier otra
+// cosa ⇒ keyword desconocida: error explícito, NUNCA se pasa --model banana
+// a agy (fail-closed).
+func classifyModelValue(v string) (modelValueKind, error) {
+	switch v {
+	case "":
+		return mvNone, nil
+	case "flash":
+		return mvFlash, nil
+	}
+	if validIDRe.MatchString(v) && strings.Contains(v, "-") {
+		return mvLiteral, nil
+	}
+	return mvNone, fmt.Errorf("unknown model keyword %q (supported: flash)", v)
+}
+
+// parseFlashCatalog es pura: recibe el stdout de `agy models` y devuelve el id
+// elegido. Regla: MAYOR versión numérica x.y; dentro de esa versión, variante
+// "medium" primero; fallback determinista = primera variante en orden
+// alfabético. Cero candidatos ⇒ error.
+func parseFlashCatalog(out string) (string, error) {
+	type cand struct {
+		id      string
+		major   int
+		minor   int
+		variant string
+	}
+	better := func(c, b *cand) bool {
+		if c.major != b.major {
+			return c.major > b.major
+		}
+		if c.minor != b.minor {
+			return c.minor > b.minor
+		}
+		if (c.variant == "medium") != (b.variant == "medium") {
+			return c.variant == "medium"
+		}
+		return c.variant < b.variant
+	}
+	var best *cand
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		id := f[0]
+		if !validIDRe.MatchString(id) {
+			continue
+		}
+		m := flashFamRe.FindStringSubmatch(id)
+		if m == nil {
+			continue
+		}
+		major, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		minor, err := strconv.Atoi(m[2])
+		if err != nil {
+			continue
+		}
+		c := &cand{id: id, major: major, minor: minor, variant: m[3]}
+		if best == nil || better(c, best) {
+			best = c
+		}
+	}
+	if best == nil {
+		return "", errors.New("agy models: cero candidatos flash (familia gemini-N.N-flash-{low,medium,high} ausente del catálogo)")
+	}
+	return best.id, nil
+}
+
+// resolveFlash consulta caché o catálogo vivo. fromCache informa a --check.
+func resolveFlash(sd, agyPath string) (id string, fromCache bool, err error) {
+	ver := agyVersion(agyPath)
+	cf := filepath.Join(sd, "flash-resolved.txt")
+	if ver != "" {
+		if b, rerr := os.ReadFile(cf); rerr == nil {
+			cv, cid, ok := strings.Cut(strings.TrimSpace(string(b)), "\t")
+			if ok && cv == ver && cid != "" {
+				return cid, true, nil
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), modelsTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, agyPath, "models").Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", false, fmt.Errorf("agy models: timeout de %s", modelsTimeout)
+		}
+		return "", false, fmt.Errorf("agy models: %w", err)
+	}
+	id, err = parseFlashCatalog(string(out))
+	if err != nil {
+		return "", false, err
+	}
+	if ver != "" {
+		_ = os.WriteFile(cf, []byte(ver+"\t"+id+"\n"), 0o600)
+	}
+	return id, false, nil
+}
+
+// resolveModelValue aplica classify + (si keyword) catálogo. Devuelve el id
+// efectivo para --model ("" = no inyectar).
+func resolveModelValue(sd, agyPath, v string) (string, error) {
+	k, err := classifyModelValue(v)
+	if err != nil {
+		return "", err
+	}
+	switch k {
+	case mvLiteral:
+		return v, nil
+	case mvFlash:
+		id, _, err := resolveFlash(sd, agyPath)
+		return id, err
+	}
+	return "", nil
 }
 
 func isSuiteDir(dir string) bool {
@@ -486,7 +632,7 @@ func zombieWarn(root, sd string) {
 	_ = os.WriteFile(f, []byte(strings.Join(keys, "\n")+"\n"), 0o600)
 }
 
-func doCheck(root string, pf *profilesFile, agyPath string) {
+func doCheck(root, sd string, pf *profilesFile, agyPath string) {
 	fmt.Printf("ag %s\n", agVersion)
 	fmt.Printf("suite:    %s\n", root)
 	manifest := filepath.Join(root, "dist", "manifest.sha256")
@@ -499,8 +645,18 @@ func doCheck(root string, pf *profilesFile, agyPath string) {
 		fmt.Printf("dist:     %d entradas bajo dist/\n", len(ents))
 	}
 	fmt.Printf("agy:      %s — %s\n", agyPath, agyVersion(agyPath))
-	if sd, err := stateDir(); err == nil {
-		fmt.Printf("state:    %s\n", sd)
+	// keyword "flash" (spec B'): resolución actual (caché válida o catálogo vivo).
+	if id, cached, err := resolveFlash(sd, agyPath); err != nil {
+		fmt.Printf("flash:    ERROR — %v\n", err)
+	} else {
+		src := "agy models (refrescado)"
+		if cached {
+			src = "caché flash-resolved.txt"
+		}
+		fmt.Printf("flash:    flash → %s [%s]\n", id, src)
+	}
+	if sdir, err := stateDir(); err == nil {
+		fmt.Printf("state:    %s\n", sdir)
 	}
 	fmt.Printf("perfiles: default=%s — %s\n", pf.DefaultProfile, strings.Join(pf.Names, ", "))
 }
@@ -526,6 +682,10 @@ INYECCIÓN (replica de la antigua agy() zsh)
   --model[/=] explícito      → no se inyecta modelo
   perfil: model = profiles[<agente-usado>] si clave no vacía, si no, model
           global del perfil; ""/null/ausente ⇒ NO se pasa --model
+  - el valor puede ser la KEYWORD "flash": se resuelve al id de MAYOR versión
+    de la familia gemini-N.N-flash-* del catálogo vivo (agy models, medio
+    preferido; caché keyed por agy --version). Keyword desconocida ⇒ error
+    fail-closed; ids concretos ⇒ passthrough literal (siempre válidos).
 
 INVARIANTES
   - linux/amd64 (machine-scoped); syscall.Exec/flock: no portable a windows.
@@ -575,7 +735,7 @@ func run() {
 		os.Exit(1)
 	}
 	if a.checkOnly {
-		doCheck(root, pf, agyPath)
+		doCheck(root, sd, pf, agyPath)
 		os.Exit(0)
 	}
 	checkAgyVersion(sd, agyPath, a.dryRun)
@@ -612,7 +772,24 @@ func run() {
 	if err != nil {
 		fatal("%v", err)
 	}
-	argv := buildArgv(a, def)
+	// Resolución de keyword (spec B'): SOLO si el valor efectivo del perfil es
+	// keyword y el usuario no pasó --model (su flag manda y jamás se resuelve);
+	// subcomando agy ⇒ cero inyección ⇒ cero resolución.
+	var effModel string
+	isSub := len(a.pass) > 0 && agySubcommands[a.pass[0]]
+	if !isSub && !a.sawModel {
+		agent := a.agentVal
+		if agent == "" {
+			agent = def.Agent
+		}
+		if mv := def.modelFor(agent); mv != "" {
+			effModel, err = resolveModelValue(sd, agyPath, mv)
+			if err != nil {
+				fatal("%v", err)
+			}
+		}
+	}
+	argv := buildArgv(a, def, effModel)
 	if a.dryRun {
 		fmt.Printf("agy %s\n", strings.Join(argv, " "))
 		os.Exit(0)

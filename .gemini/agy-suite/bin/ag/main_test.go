@@ -130,63 +130,70 @@ func TestParseArgs(t *testing.T) {
 
 func TestBuildArgv(t *testing.T) {
 	t.Parallel()
-	flash := &profileDef{Agent: "commander", Model: "gemini-3.8-flash-medium",
-		Agents: map[string]string{"pe": "gemini-3.8-flash-medium"}}
-	defecto := &profileDef{Agent: "commander", Model: ""}
+	// model ya resuelto por resolveModelValue (la resolucion NO vive aqui).
+	const M = "gemini-3.8-flash-medium"
+	flash := &profileDef{Agent: "commander"}
+	defecto := &profileDef{Agent: "commander"}
 	cases := []struct {
-		name string
-		a    *parsedArgs
-		def  *profileDef
-		want []string
+		name  string
+		a     *parsedArgs
+		def   *profileDef
+		model string
+		want  []string
 	}{
 		{
-			name: "default perfil solo inyecta agent",
-			a:    &parsedArgs{pass: []string{"hola"}},
-			def:  defecto,
-			want: []string{"--agent", "commander", "hola"},
+			name:  "default perfil solo inyecta agent",
+			a:     &parsedArgs{pass: []string{"hola"}},
+			def:   defecto,
+			model: "",
+			want:  []string{"--agent", "commander", "hola"},
 		},
 		{
-			name: "flash inyecta agent y model",
-			a:    &parsedArgs{pass: []string{"t"}},
-			def:  flash,
-			want: []string{"--agent", "commander", "--model", "gemini-3.8-flash-medium", "t"},
+			name:  "flash inyecta agent y model resuelto",
+			a:     &parsedArgs{pass: []string{"t"}},
+			def:   flash,
+			model: M,
+			want:  []string{"--agent", "commander", "--model", M, "t"},
 		},
 		{
-			name: "subcomando cero inyeccion",
-			a:    &parsedArgs{pass: []string{"plugin", "list"}},
-			def:  flash,
-			want: []string{"plugin", "list"},
+			name:  "subcomando cero inyeccion",
+			a:     &parsedArgs{pass: []string{"plugin", "list"}},
+			def:   flash,
+			model: M,
+			want:  []string{"plugin", "list"},
 		},
 		{
-			name: "agent explicito anula agente pero model usa clave del agente usado",
-			a:    &parsedArgs{pass: []string{"--agent", "pe", "x"}, sawAgent: true, agentVal: "pe"},
-			def:  flash,
-			// la inyeccion va delante del passthrough: agy (commander) agrupa
-			// opciones por nombre, el orden --model/--agent es irrelevante.
-			want: []string{"--model", "gemini-3.8-flash-medium", "--agent", "pe", "x"},
+			name:  "agent explicito anula agente, model inyectado",
+			a:     &parsedArgs{pass: []string{"--agent", "pe", "x"}, sawAgent: true, agentVal: "pe"},
+			def:   flash,
+			model: M,
+			want:  []string{"--model", M, "--agent", "pe", "x"},
 		},
 		{
-			name: "model explicito anula model pero no agente",
-			a:    &parsedArgs{pass: []string{"--model", "y", "x"}, sawModel: true},
-			def:  flash,
-			want: []string{"--agent", "commander", "--model", "y", "x"},
+			name:  "model explicito anula model pero no agente",
+			a:     &parsedArgs{pass: []string{"--model", "y", "x"}, sawModel: true},
+			def:   flash,
+			model: "",
+			want:  []string{"--agent", "commander", "--model", "y", "x"},
 		},
 		{
-			name: "dd literal conserva inyeccion delante",
-			a:    &parsedArgs{pass: []string{"--", "--profile", "x"}},
-			def:  defecto,
-			want: []string{"--agent", "commander", "--", "--profile", "x"},
+			name:  "dd literal conserva inyeccion delante",
+			a:     &parsedArgs{pass: []string{"--", "--profile", "x"}},
+			def:   defecto,
+			model: "",
+			want:  []string{"--agent", "commander", "--", "--profile", "x"},
 		},
 		{
-			name: "sin prompt interactive",
-			a:    &parsedArgs{pass: []string{}},
-			def:  defecto,
-			want: []string{"--agent", "commander"},
+			name:  "sin prompt interactive",
+			a:     &parsedArgs{pass: []string{}},
+			def:   defecto,
+			model: "",
+			want:  []string{"--agent", "commander"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildArgv(tc.a, tc.def)
+			got := buildArgv(tc.a, tc.def, tc.model)
 			if len(got) != len(tc.want) {
 				t.Fatalf("buildArgv = %q, want %q", got, tc.want)
 			}
@@ -219,6 +226,122 @@ func TestModelFor(t *testing.T) {
 				t.Errorf("modelFor(%q) = %q, want %q", tc.agent, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClassifyModelValue(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		val     string
+		want    modelValueKind
+		wantErr bool
+	}{
+		{"", mvNone, false},
+		{"flash", mvFlash, false},
+		{"gemini-3.8-flash-medium", mvLiteral, false},
+		{"gemini-4-argon-low", mvLiteral, false},
+		{"claude-opus-5-5-high", mvLiteral, false},
+		{"gpt-oss-120b-medium", mvLiteral, false},
+		{"antigravity-acp/gemini-4-argon", mvNone, true}, // "/" no es charset de id ⇒ keyword rara
+		{"pro", mvNone, true},
+		{"inherit", mvNone, true},
+		{"banana", mvNone, true},
+		{"Flash", mvNone, true},
+		{"3.8", mvNone, true},
+	}
+	for _, tc := range cases {
+		got, err := classifyModelValue(tc.val)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("classifyModelValue(%q) queria error, got %v", tc.val, got)
+				continue
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("classifyModelValue(%q): %v", tc.val, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("classifyModelValue(%q) = %v, want %v", tc.val, got, tc.want)
+		}
+	}
+	// El mensaje exacto del spec para keyword desconocida:
+	if _, err := classifyModelValue("banana"); err == nil || err.Error() != `unknown model keyword "banana" (supported: flash)` {
+		t.Errorf("mensaje de keyword desconocida no conforme: %v", err)
+	}
+}
+
+func TestParseFlashCatalog(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		out  string
+		want string
+		err  bool
+	}{
+		{
+			name: "catalogo real medido 2026-11-26 (gy 1.5.17, muestra)",
+			out: "gemini-4-argon-medium\tGemini 4 Argon (Medium)\n" +
+				"gemini-pro-orchestrator\tOrchestrator (Carbon)\n" +
+				"gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n" +
+				"gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n" +
+				"gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n" +
+				"claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n",
+			want: "gemini-3.8-flash-medium",
+		},
+		{
+			name: "3.9 gana a 3.8",
+			out: "gemini-3.8-flash-medium\n" +
+				"gemini-3.9-flash-low\ngemini-3.9-flash-medium\ngemini-3.9-flash-high\n",
+			want: "gemini-3.9-flash-medium",
+		},
+		{
+			name: "sin medium en la mayor: alfabético determinista",
+			out: "gemini-3.8-flash-medium\n" +
+				"gemini-3.9-flash-low\ngemini-3.9-flash-high\n",
+			want: "gemini-3.9-flash-high",
+		},
+		{
+			name: "version manda sobre variante (bare 3.9 vs medium 3.8)",
+			out:  "gemini-3.8-flash-medium\ngemini-3.9-flash\n",
+			want: "gemini-3.9-flash",
+		},
+		{
+			name: "lineas de ruido y no-ids se ignoran",
+			out: "Fetching available models...\n" +
+				"GEMINI-3.8-flash-medium uppercase invalid\n" +
+				"  \n" +
+				"gemini-3.10-flash-low\tGemini 3.10 Flash (Low)\n" +
+				"gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n",
+			want: "gemini-3.10-flash-low",
+		},
+		{name: "catalogo vacio", out: "", err: true},
+		{name: "sin familia flash", out: "gemini-4-argon-medium\tx\nclaude-sonnet-5-5-high\ty\n", err: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseFlashCatalog(tc.out)
+			if tc.err {
+				if err == nil {
+					t.Fatalf("queria error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Errorf("parseFlashCatalog = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// determinismo: doble pasada sobre el mismo input ruidoso
+	noisy := "gemini-3.9-flash-low\ngemini-3.9-flash-high\ngemini-3.8-flash-medium\n"
+	a, _ := parseFlashCatalog(noisy)
+	b, _ := parseFlashCatalog(noisy)
+	if a != b || a != "gemini-3.9-flash-high" {
+		t.Errorf("no determinista: %q vs %q", a, b)
 	}
 }
 
@@ -325,7 +448,14 @@ func TestRealProfilesFile(t *testing.T) {
 	if d, _ := pf.get("default"); d.Model != "" {
 		t.Errorf("default debe NO pasar --model, got %q", d.Model)
 	}
-	if d, _ := pf.get("flash"); d.Model != "gemini-3.8-flash-medium" {
-		t.Errorf("flash: model = %q", d.Model)
+	// spec B': el perfil flash usa la KEYWORD, no el id literal.
+	d, _ := pf.get("flash")
+	if d.Model != "flash" {
+		t.Errorf("flash: model = %q, want keyword flash", d.Model)
+	}
+	for _, agent := range []string{"pe", "go-architect", "organiza"} {
+		if got := d.modelFor(agent); got != "flash" {
+			t.Errorf("flash.modelFor(%s) = %q, want flash", agent, got)
+		}
 	}
 }

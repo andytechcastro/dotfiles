@@ -1,5 +1,5 @@
 {
-  "default_profile": "default",
+  "default_profile": "flash",
   "profiles": {
     "default": {
       "agent": "commander",
@@ -7,21 +7,21 @@
     },
     "flash": {
       "agent": "commander",
-      "model": "gemini-3.8-flash-medium",
-      "pe": "gemini-3.8-flash-medium",
-      "go-architect": "gemini-3.8-flash-medium",
-      "python-architect": "gemini-3.8-flash-medium",
-      "frontend-architect": "gemini-3.8-flash-medium",
-      "qa-architect": "gemini-3.8-flash-medium",
-      "security-architect": "gemini-3.8-flash-medium",
-      "doc-architect": "gemini-3.8-flash-medium",
-      "finanzas": "gemini-3.8-flash-medium",
-      "life": "gemini-3.8-flash-medium",
-      "coach": "gemini-3.8-flash-medium",
-      "chef": "gemini-3.8-flash-medium",
-      "barista": "gemini-3.8-flash-medium",
-      "habitos": "gemini-3.8-flash-medium",
-      "organiza": "gemini-3.8-flash-medium"
+      "model": "flash",
+      "pe": "flash",
+      "go-architect": "flash",
+      "python-architect": "flash",
+      "frontend-architect": "flash",
+      "qa-architect": "flash",
+      "security-architect": "flash",
+      "doc-architect": "flash",
+      "finanzas": "flash",
+      "life": "flash",
+      "coach": "flash",
+      "chef": "flash",
+      "barista": "flash",
+      "habitos": "flash",
+      "organiza": "flash"
     }
   }
 }

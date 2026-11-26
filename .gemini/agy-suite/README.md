@@ -340,10 +340,18 @@ ag --check / --dry-run / --no-rebuild / --build / --version / --help
 ```
 
 Semántica de inyección: perfil `default` = **no pasa `--model`** (cadena vacía);
-`flash` = todo a `gemini-3.8-flash-medium` (el id ya codifica la variante — **no**
-se inyecta `--effort`). `--agent`/`--model` explícitos del usuario suprimen esa
-inyección. `model_profiles.json` (aquí, formato `{default_profile, profiles}`)
-resuelve: `profiles[<agente-usado>]` no vacío gana al `model` global.
+`flash` = keyword de tier `"flash"` en las 15 claves + `model` global — resuelta al
+launch contra el catálogo vivo de `agy models` (formato medido 2026-11-26: TSV
+`id\tdisplay` por línea, ~1.6 s ⇒ caché `$XDG_STATE_HOME/agy-port/flash-resolved.txt`
+keyed por `agy --version`), eligiendo la mayor familia `gemini-N.N-flash-*` con
+variante `medium` preferida (hoy: `gemini-3.8-flash-medium`; sube a 3.9/4.x sola
+cuando agy los publique). Un valor id-concreto sigue siendo passthrough literal;
+keyword desconocida ⇒ `unknown model keyword 'X' (supported: flash)` y muerte
+(fail-closed: nunca se pasa `--model banana`). El id ya codifica la variante —
+**no** se inyecta `--effort`. `--agent`/`--model` explícitos del usuario suprimen
+esa inyección/resolución. `model_profiles.json` (aquí, formato
+`{default_profile, profiles}`) resuelve: `profiles[<agente-usado>]` no vacío gana
+al `model` global. `ag --check` imprime la resolución vigente de la keyword.
 
 Errores/contrato (diseño Phase 1.5 aprobado): `agy` ausente ⇒ exit 127; JSON roto
 o perfil desconocido ⇒ die + lista; **fallo de build.sh o sync.sh ⇒ muerte con el
