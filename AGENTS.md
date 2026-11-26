@@ -196,7 +196,9 @@ native-key eras, tier/quota chronicle, superseded cost projections, rollback mec
 `vendor/antigravity-port/` kit, upstream PR #623 / issues #621-622 — is in
 `docs/history/provider-eras-native-google.md`; the `google/*` troubleshooting rows that re-apply only
 after a rollback are in `docs/history/rollback-era-troubleshooting.md`. **Live agy port (2026-11-20):** the opencode→Antigravity CLI roster port is operative →
-`.gemini/agy-suite/README.md` + ADR 0012 (`docs/adr/0012-antigravity-port.md`); there is NO `docs/history/antigravity-port/`
+`.gemini/agy-suite/README.md` + ADR 0012 (`docs/adr/0012-antigravity-port.md`); launcher parity with `oc`: **`ag`**
+(Go, `.gemini/agy-suite/bin/ag/`, unconditional build+sync under flock, `model_profiles.json` profiles `default`/`flash`,
+machine-scoped linux/amd64 — install `go build -o ~/.local/bin/ag .`); there is NO `docs/history/antigravity-port/`
 chronicle — this line is the only agy pointer in this file (operative-only budget, ADR 0009).
 
 ### No error-based model fallback in V2 (platform limitation)

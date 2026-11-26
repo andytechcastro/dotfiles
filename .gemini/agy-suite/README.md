@@ -120,8 +120,13 @@ en `description`.
 
 - **Desviaciones/port notes**: `mode: primary` (opencode) → `subagent: true` en agy (convención
   F2a); Engram MCP eliminado — los ficheros `~/notas/<agent>/` son la única memoria; el routing
-  por modelo (ADR 0008 argon/luna/mimo) no existe en el frontmatter de agentes agy (SKILL ordena
-  dropping `model`) → TODO-LIVE: confirmar superficie de model-selection en agy; ADR-0004
+  por modelo: **SUPERFICIE MEDIDA 2026-11-26** — el frontmatter agy SÍ parsea `model:`
+  (valores `flash`/`inherit`); `agy models` emite ids validables y **`--model` GANA al
+  frontmatter** (evidencia: log «Propagating selected model override» con
+  `--agent pe --model gemini-4-hydrogen-low`); id inválido ⇒ agy sale 1 listando el
+  catálogo. El pinning por sesión vive en el launcher `ag` + `model_profiles.json`
+  (§ag — launcher). Routing ADR 0008 argon/luna/mimo portado por perfiles, no por
+  frontmatter (SKILL ordena dropping `model`). ADR-0004
   cross-isolation de notas queda como **doctrina en body** (agy tools allow-list no expresan
   paths) — coach/chef/barista (los web-open) con finanzas+life vetados en body.
 
@@ -307,3 +312,50 @@ agente main invoque subagentes) = NO PROBADO — TODO-LIVE para la certificació
 Sondas del experimento de descubrimiento (`probe-flat.md`, `probe-nested/`) eliminadas del
 directorio global tras confirmar el mecanismo — `ls ~/.gemini/config/agents` = exactamente los
 15 portados. Uninstall invariante: los mismos 15 nombres.
+
+## ag — launcher (`bin/ag/`)
+
+Equivalente en Go (stdlib-only) a `oc` para opencode: capa única que sustituye a la
+función `agy()` retirada de `~/.zshrc` (2026-11-26). Cada arranque ejecuta
+`build.sh + sync.sh` **incondicionales** bajo `flock`
+(`$XDG_STATE_HOME/agy-port/build.lock`, timeout 120 s) y luego
+`syscall.Exec(/usr/bin/agy, argv)`. Machine-scoped: **linux/amd64** (Arch); sin
+cross-compile soportado — homesrv (aarch64) no usa `ag`.
+
+```bash
+# instalación (NUNCA construir dentro del repo):
+cd ~/Proyectos/dotfiles/.gemini/agy-suite/bin/ag
+go build -o ~/.local/bin/ag .
+~/.local/bin/ag --build   # 1ª vez desde el repo: siembra la raíz del suite
+                          # en $XDG_STATE_HOME/agy-port/suite-root
+
+# uso diario:
+ag                        # build+sync + agy --agent commander (interactivo)
+ag "hola"                 # prompt con el agente/modelo del perfil
+ag --profile flash "hola" # + --model gemini-3.8-flash-medium
+ag --profile flash --agent pe "hola"   # modelo por clave de agente del perfil
+ag models                 # subcomando agy → CERO inyección (tabla espejo zshrc)
+ag --plugin x             # -- termina el parseo de ag; literal a agy
+ag --check / --dry-run / --no-rebuild / --build / --version / --help
+```
+
+Semántica de inyección: perfil `default` = **no pasa `--model`** (cadena vacía);
+`flash` = todo a `gemini-3.8-flash-medium` (el id ya codifica la variante — **no**
+se inyecta `--effort`). `--agent`/`--model` explícitos del usuario suprimen esa
+inyección. `model_profiles.json` (aquí, formato `{default_profile, profiles}`)
+resuelve: `profiles[<agente-usado>]` no vacío gana al `model` global.
+
+Errores/contrato (diseño Phase 1.5 aprobado): `agy` ausente ⇒ exit 127; JSON roto
+o perfil desconocido ⇒ die + lista; **fallo de build.sh o sync.sh ⇒ muerte con el
+exit code del script** (no se lanza agy con dist/ sin validar o instalación a
+medias — P6 hook roto sigue sin certificar); Ctrl+C durante build/sync ⇒ no lanza.
+
+Residuales documentados: hand-edits en `~/.gemini` quedan **reparados por el sync
+incondicional** de cada arranque (ya no pueden sobreviver a un lanzamiento); la
+trampa «mtimes preservados» del oráculo de staleness queda **disuelta** por la
+incondicionalidad (no hay oráculo condicional); zombis de agentes
+(producidos antes, ausentes hoy en `dist/*/agents/`) ⇒ **WARN-only** con línea
+`agy agent delete <stem>`, nunca borra; upgrade de agy detectado vs
+`$XDG_STATE_HOME/agy-port/agy-version` ⇒ WARN grande de re-certificación
+(§Re-test gate) — el freeze post-upgrade es disciplina del owner, `ag` solo avisa.
+La primera ejecución con `agy --version` OK siembra el fichero sin avisar.

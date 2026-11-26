@@ -259,6 +259,8 @@ docs/
 .gemini/agy-suite/dist/
 .gemini/agy-suite/dist.stage/
 .gemini/agy-suite/dotagents/
+.gemini/agy-suite/bin/ag/ag
+.gemini/agy-suite/bin/ag/*.test
 
 # Antigravity external credential/audit stores
 .config/antigravity/

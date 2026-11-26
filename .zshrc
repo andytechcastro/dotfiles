@@ -167,6 +167,9 @@ fi
 # Added by Antigravity CLI installer
 export PATH="/home/andres/.local/bin:$PATH"
 
+# Antigravity CLI: la capa de wrapper es el binario `ag` (~/.local/bin/ag,
+# fuente .gemini/agy-suite/bin/ag/). La función agy() se retiró 2026-11-26.
+
 # Personal life agents - quick access
 alias checkin='oc --agent life'
 alias finanzas='oc --agent finanzas'
