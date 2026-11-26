@@ -3,7 +3,14 @@
   "profiles": {
     "optimus": {
       "agent": "commander",
-      "model": ""
+      "model": "",
+      "finanzas": "gemini-4-argon",
+      "life": "gemini-4-argon",
+      "coach": "gemini-4-argon",
+      "organiza": "gemini-4-hydrogen",
+      "habitos": "gemini-4-neon",
+      "barista": "gemini-4-neon",
+      "chef": "gemini-4-neon"
     },
     "flash": {
       "agent": "commander",

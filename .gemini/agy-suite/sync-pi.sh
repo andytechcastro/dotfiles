@@ -223,7 +223,7 @@ fi
 
 # --- step 6: cross-compile LOCAL del `ag` + deploy tmp+mv (ETXTBSY) ---------------------------
 if [ "$DRY_RUN" = 1 ]; then
-  log "6/7 DRY-RUN plan: cd bin/ag && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ag-arm64.tmp; scp a mktemp remoto; mv a $PI_DEST/agy-suite/bin/ag/ag; ln -s ~/.local/bin/ag (si libre)"
+  log "6/7 DRY-RUN plan: cd bin/ag && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ag-arm64.tmp; scp a mktemp remoto; mv a $PI_DEST/agy-suite/bin/ag/ag; ln -s ~/.local/bin/ag (si libre); echo optimus > ~/.local/share/agy-port/default-profile"
 else
   command -v go >/dev/null 2>&1 || die "go not found locally — required for the arm64 cross-compile"
   log "6/7 cross-compile ag linux/arm64 (build local, cero go en la Pi)"
@@ -255,6 +255,11 @@ else
   echo "[pi-sync] 6/7 symlink creado: \$LINK -> \$DEST/ag"
 fi
 rm -f '$RTMP' 2>/dev/null || true
+# default-profile por maquina: el Pi arranca en optimus (override del default_profile
+# del JSON, shared; leelo resolveDefaultProfile de ag via state file XDG). Idempotente.
+mkdir -p "\$HOME/.local/share/agy-port"
+echo 'optimus' > "\$HOME/.local/share/agy-port/default-profile"
+echo "[pi-sync] 6/7 state file escrito: ~/.local/share/agy-port/default-profile = optimus"
 EOF
   rm -f "bin/ag/ag-arm64.tmp"
   log "6/7 OK: binario arm64 en $PI_DEST/agy-suite/bin/ag/ag"

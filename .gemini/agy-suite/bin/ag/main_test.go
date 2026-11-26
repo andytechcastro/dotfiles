@@ -619,3 +619,125 @@ func TestRunSyncPi(t *testing.T) {
 		}
 	})
 }
+
+// --- default de perfil por máquina: env > state-file > JSON ------------------
+
+func TestResolveDefaultProfile(t *testing.T) {
+	t.Parallel()
+	pf := &profilesFile{
+		DefaultProfile: "default",
+		Names:          []string{"default", "flash", "optimus"},
+		Defs: map[string]*profileDef{
+			"default": {Agent: "c"},
+			"flash":   {Agent: "c", Model: "flash"},
+			"optimus": {Agent: "c"},
+		},
+	}
+	env := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return func(k string) string { return m[k] }
+	}
+	ptr := func(s string) *string { return &s }
+	const disponibles = "Disponibles: default, flash, optimus"
+	cases := []struct {
+		name    string
+		getenv  func(string) string
+		state   *string // nil = fichero ausente; puntero = contenido escrito
+		want    string
+		wantErr string // mensaje EXACTO esperado (cero import strings en tests)
+	}{
+		{
+			name:   "env gana a state y a JSON",
+			getenv: env("AGY_DEFAULT_PROFILE", "optimus"),
+			state:  ptr("flash\n"),
+			want:   "optimus",
+		},
+		{
+			name:   "state gana a JSON sin env (primera linea no vacia, recortada)",
+			getenv: env(),
+			state:  ptr("\n\n  flash \noptimus\n"),
+			want:   "flash",
+		},
+		{
+			name:   "JSON gana sin env ni fichero",
+			getenv: env(),
+			state:  nil,
+			want:   "default",
+		},
+		{
+			name:   "env vacio es ausente: manda state",
+			getenv: env("AGY_DEFAULT_PROFILE", ""),
+			state:  ptr("optimus\n"),
+			want:   "optimus",
+		},
+		{
+			name:   "env solo espacios es ausente: manda JSON",
+			getenv: env("AGY_DEFAULT_PROFILE", "   "),
+			state:  nil,
+			want:   "default",
+		},
+		{
+			name:   "state-file con perfil desconocido: fail-closed con disponibles",
+			getenv: env(),
+			state:  ptr("zombie\n"),
+			wantErr: `default-profile: perfil "zombie" no encontrado. ` + disponibles,
+		},
+		{
+			name:   "env con perfil desconocido: fail-closed atribuye la fuente",
+			getenv: env("AGY_DEFAULT_PROFILE", "banana"),
+			state:  ptr("flash\n"), // no se mira: env gana y muere validado
+			wantErr: `AGY_DEFAULT_PROFILE: perfil "banana" no encontrado. ` + disponibles,
+		},
+		{
+			name:   "fichero existente vacio tras recortar: ignorar, no morir",
+			getenv: env(),
+			state:  ptr("  \n\t\n"),
+			want:   "default",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := t.TempDir()
+			if tc.state != nil {
+				if err := os.WriteFile(filepath.Join(sd, "default-profile"), []byte(*tc.state), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := resolveDefaultProfile(pf, sd, tc.getenv)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("queria error, got %q", got)
+				}
+				if err.Error() != tc.wantErr {
+					t.Errorf("error = %q, want %q", err.Error(), tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveDefaultProfile: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// El guard de run() (explicit wins) es `if name == ""`: --profile no vacio
+// Jamas llama a resolveDefaultProfile. Prueba unitaria del guard + probes de
+// integracion (ver reporte): AGY_DEFAULT_PROFILE con --profile explicito.
+func TestExplicitProfileBypassesMachineDefault(t *testing.T) {
+	t.Parallel()
+	a, err := parseArgs([]string{"--profile", "flash", "hola"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.profileName == "" {
+		t.Fatal("parseArgs perdio el perfil explicito")
+	}
+	// Con explicito no vacio, run() usa a.profileName sin consultar env/state:
+	// cualquier valor de resolveDefaultProfile queda descartado por contrato.
+}

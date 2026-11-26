@@ -369,9 +369,15 @@ ag --plugin x             # -- termina el parseo de ag; literal a agy
 ag --check / --dry-run / --no-rebuild / --build / --version / --help
 ```
 
-Semántica de inyección: perfil `optimus` = **no pasa `--model`** (cadena vacía;
-el nombre viejo `default` se retiró por confuso — NO es el perfil por defecto de
-arranque, ese es `flash`);
+Semántica de inyección: perfil `optimus` = **no pasa `--model`** para commander y
+los 8 técnicos (cadena vacía), pero SÍ inyecta el modelo bare del roster personal de
+Tony a los 7 personales (`finanzas`/`life`/`coach`→`gemini-4-argon`,
+`organiza`→`gemini-4-hydrogen`, `habitos`/`barista`/`chef`→`gemini-4-neon`; ids bare
+validados en `--model` 2026-11-26); el perfil por defecto de arranque puede
+sobrescribirse por máquina con `$XDG_STATE_HOME/agy-port/default-profile` (primera
+línea no vacía) o `AGY_DEFAULT_PROFILE` — precedencia: env > state file > JSON
+`default_profile` (que en repo es `flash`; `sync-pi.sh` escribe `optimus` en la Pi en
+cada sync); el nombre viejo `default` se retiró por confuso;
 `flash` = keyword de tier `"flash"` en las 15 claves + `model` global — resuelta al
 launch contra el catálogo vivo de `agy models` (formato medido 2026-11-26: TSV
 `id\tdisplay` por línea, ~1.6 s ⇒ caché `$XDG_STATE_HOME/agy-port/flash-resolved.txt`

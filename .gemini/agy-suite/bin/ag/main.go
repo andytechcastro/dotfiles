@@ -245,6 +245,42 @@ func (f *profilesFile) get(name string) (*profileDef, error) {
 	return d, nil
 }
 
+// resolveDefaultProfile: perfil efectivo cuando el usuario NO pasa --profile
+// (override por máquina). Precedencia fija, en este orden:
+//
+//	1. env AGY_DEFAULT_PROFILE no vacío (tras recortar) — escape hatch
+//	2. <sd>/default-profile: primera línea no vacía tras recortar. Fichero
+//	   ausente/ilegible ⇒ silencio; presente pero vacío tras recortar ⇒ se
+//	   IGNORA (no muere).
+//	3. default_profile del JSON (comportamiento histórico)
+//
+// Nombre inexistente en 1 o 2 ⇒ error fail-closed con la fuente atribuida y
+// los disponibles (mismo estilo que --profile desconocido vía pf.get; no se
+// cae al nivel 3 con un valor podrido). El --profile explícito del usuario
+// gana a los 3 niveles y ni pasa por aquí. getenv inyectable para tests
+// (os.Getenv en producción); el fichero se lee una sola vez.
+func resolveDefaultProfile(pf *profilesFile, sd string, getenv func(string) string) (string, error) {
+	if v := strings.TrimSpace(getenv("AGY_DEFAULT_PROFILE")); v != "" {
+		if _, err := pf.get(v); err != nil {
+			return "", fmt.Errorf("AGY_DEFAULT_PROFILE: %w", err)
+		}
+		return v, nil
+	}
+	if b, err := os.ReadFile(filepath.Join(sd, "default-profile")); err == nil {
+		for _, ln := range strings.Split(string(b), "\n") {
+			s := strings.TrimSpace(ln)
+			if s == "" {
+				continue
+			}
+			if _, err := pf.get(s); err != nil {
+				return "", fmt.Errorf("%s: %w", "default-profile", err)
+			}
+			return s, nil
+		}
+	}
+	return pf.DefaultProfile, nil
+}
+
 // buildArgv compone el argv final de agy (sin argv[0]). model es el valor
 // EFECTIVO ya resuelto (keyword "flash" → id de catálogo vía resolveModelValue;
 // "" ⇒ no inyectar --model). Subcomando o --model explícito del usuario ⇒
@@ -735,6 +771,9 @@ INYECCIÓN (replica de la antigua agy() zsh)
   --model[/=] explícito      → no se inyecta modelo
   perfil: model = profiles[<agente-usado>] si clave no vacía, si no, model
           global del perfil; ""/null/ausente ⇒ NO se pasa --model
+  default sin --profile (por máquina): AGY_DEFAULT_PROFILE >
+          $XDG_STATE_HOME/agy-port/default-profile (1ª línea no vacía) >
+          default_profile del JSON; nombre unknown ⇒ fail-closed
   - el valor puede ser la KEYWORD "flash": se resuelve al id de MAYOR versión
     de la familia gemini-N.N-flash-* del catálogo vivo (agy models, medio
     preferido; caché keyed por agy --version). Keyword desconocida ⇒ error
@@ -827,7 +866,17 @@ func run() {
 		fmt.Fprintln(os.Stderr, "ag: build+sync OK")
 		os.Exit(0)
 	}
-	def, err := pf.get(a.profileName)
+	// --profile explícito gana a la precedencia de máquina (env > state > JSON)
+	// y no la consulta; la resolución (y su única lectura del fichero) ocurre
+	// solo cuando el usuario no pidió perfil.
+	name := a.profileName
+	if name == "" {
+		var rerr error
+		if name, rerr = resolveDefaultProfile(pf, sd, os.Getenv); rerr != nil {
+			fatal("%v", rerr)
+		}
+	}
+	def, err := pf.get(name)
 	if err != nil {
 		fatal("%v", err)
 	}
