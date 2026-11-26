@@ -30,11 +30,16 @@ permissions:
   - { action: shell, resource: "security*", effect: deny }
   - { action: shell, resource: "sysctl*", effect: deny }
   # Leaf hardening (V2-evaluated actions only): no grandchild subagents, no web egress.
-  # MCP namespace denies NOT ported by owner ruling; kill-test 2026-11-23 proved them
-  # FUNCTIONAL ({action: "gcp*"} filters tools.gcp.* from the catalog). See ADR 0014.
+  # MCP namespace denies PORTED by owner ruling D-CORTE 2026-11-23: gcp/google_drive/
+  # playwright cut from leaf catalogs, uniform x7. NEVER deny engram*/context7*/gh_grep*/
+  # codebase-memory* (breaks memory doctrine). Catalog-filter claim awaits invocation-grade
+  # proof after daemon restart (2026-11-23 kill-test was self-report only). See ADR 0014.
   - { action: webfetch, resource: "*", effect: deny }
   - { action: websearch, resource: "*", effect: deny }
   - { action: subagent, resource: "*", effect: deny }
+  - { action: "gcp*", resource: "*", effect: deny }
+  - { action: "google_drive*", resource: "*", effect: deny }
+  - { action: "playwright*", resource: "*", effect: deny }
 ---
 <!-- Sub-agent permission rules: see prompts/_subagent_permissions.md. Destructive ops (rm -rf /, mkfs, dd), git writes, network, and macOS security commands are denied. -->
 

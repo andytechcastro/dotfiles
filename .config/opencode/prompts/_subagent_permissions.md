@@ -3,7 +3,12 @@
 > **This file is documentation. It enforces nothing and no template includes it.**
 > The old title claimed "DRY — included by all technical sub-agents": **FALSE**, measured 2026-11-23 —
 > `rg --files -g` / `rg '{file:'` over `builder/templates/agent/*.md` shows **zero** `{file:…_subagent_permissions}`
-> includes, because **frontmatter `permissions:` does not support `{file:}` includes at all** (only the body does).
+> includes. **Correction 2026-11-23 (ADR 0014 kill-test era):** the older claim that frontmatter
+> `permissions:` "does not support `{file:}` includes at all" was FALSE as a mechanism statement — the
+> builder splices `{file:}` into frontmatter verbatim (proved in the fragment era:
+> `templates/permissions/technical.yaml` round-tripped BYTE-EXACT ×15 into the compiled artifacts).
+> The includes are absent because the owner **chose inline ×7** (ADR 0014), retiring the fragment,
+> `preflightPermissions` and `TestPermissions`.
 > The deny-set is therefore **repeated literally in the 7 technical templates**
 > (`PE`, `go_architect`, `python_architect`, `frontend_architect`, `qa_architect`, `security_architect`,
 > `doc_architect`) — B4 verified the 7 blocks byte-identical (`diff` = IDENTICAL ×6) and re-applied every
@@ -20,8 +25,13 @@
    BEFORE any `"*": "deny"`-style catch-all reorganization, and **no allow may follow a deny you mean to be
    final** — with last-match-wins a later allow re-opens exactly the hole the deny closed. B4b: "sin regla
    `allow` compensatoria", because a narrow allow under `*`-crosses-`/` + `..` traversal re-opens the deny.
-3. **Docs action names only**: `shell`, `subagent`, `webfetch`, `websearch`, `read`, `edit`. The
+3. **Docs action names + MCP namespace lane**: `shell`, `subagent`, `webfetch`, `websearch`, `read`, `edit`. The
    `bash:`/`task:` twins are **dead code** (proved at runtime) and have been removed from every template.
+   MCP server-name actions (`gcp*`, `google_drive*`, `playwright*`) ARE accepted in frontmatter and by owner
+   ruling D-CORTE 2026-11-23 they cut the three egress-capable servers from the 7 technical leaves — the
+   catalog-filter EFFECT is documented doctrine from the 2026-11-16 measurements but this machine has only
+   **self-report-grade** evidence for namespaces (2026-11-23 kill-test was model-reported, not invocation-
+   proved; needs daemon restart + tool-call attempt).
 4. A deny is HARD and silent: `shell`-deny produces `Permission denied: shell`, zero prompts, exit without
    execution.
 5. Denying `subagent`/`webfetch`/`websearch` also **filters the model tool catalog** — the model literally
