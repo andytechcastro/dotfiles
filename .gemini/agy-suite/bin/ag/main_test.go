@@ -448,14 +448,13 @@ func TestRealProfilesFile(t *testing.T) {
 	if d, _ := pf.get("optimus"); d.Model != "" {
 		t.Errorf("optimus debe NO pasar --model, got %q", d.Model)
 	}
-	// spec B': el perfil flash usa la KEYWORD, no el id literal.
 	d, _ := pf.get("flash")
-	if d.Model != "flash" {
-		t.Errorf("flash: model = %q, want keyword flash", d.Model)
+	if d.Model != "gemini-4-hydrogen-medium" {
+		t.Errorf("flash: model = %q, want gemini-4-hydrogen-medium", d.Model)
 	}
 	for _, agent := range []string{"pe", "go-architect", "organiza"} {
-		if got := d.modelFor(agent); got != "flash" {
-			t.Errorf("flash.modelFor(%s) = %q, want flash", agent, got)
+		if got := d.modelFor(agent); got != "gemini-4-hydrogen-medium" {
+			t.Errorf("flash.modelFor(%s) = %q, want gemini-4-hydrogen-medium", agent, got)
 		}
 	}
 }

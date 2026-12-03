@@ -14,21 +14,21 @@
     },
     "flash": {
       "agent": "commander",
-      "model": "flash",
-      "pe": "flash",
-      "go-architect": "flash",
-      "python-architect": "flash",
-      "frontend-architect": "flash",
-      "qa-architect": "flash",
-      "security-architect": "flash",
-      "doc-architect": "flash",
-      "finanzas": "flash",
-      "life": "flash",
-      "coach": "flash",
-      "chef": "flash",
-      "barista": "flash",
-      "habitos": "flash",
-      "organiza": "flash"
+      "model": "gemini-4-hydrogen-medium",
+      "pe": "gemini-4-hydrogen-medium",
+      "go-architect": "gemini-4-hydrogen-medium",
+      "python-architect": "gemini-4-hydrogen-medium",
+      "frontend-architect": "gemini-4-hydrogen-medium",
+      "qa-architect": "gemini-4-hydrogen-medium",
+      "security-architect": "gemini-4-hydrogen-medium",
+      "doc-architect": "gemini-4-hydrogen-medium",
+      "finanzas": "gemini-4-hydrogen-medium",
+      "life": "gemini-4-hydrogen-medium",
+      "coach": "gemini-4-hydrogen-medium",
+      "chef": "gemini-4-hydrogen-medium",
+      "barista": "gemini-4-hydrogen-medium",
+      "habitos": "gemini-4-hydrogen-medium",
+      "organiza": "gemini-4-hydrogen-medium"
     }
   }
 }
