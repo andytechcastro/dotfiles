@@ -216,18 +216,48 @@ export default Plugin.define({
     // inflation (e.g. 170 sessions for 1 real conversation, issue #116).
     const subAgentSessions = new Set<string>()
 
+    // Lifecycle fix (2026-12-03): OpenCode sessions are rarely deleted, so rows
+    // registered here used to stay "active" (ended_at IS NULL) forever. That made
+    // mem_save's session auto-resolution fail closed with "multiple active runtime
+    // sessions" once enough zombies accumulated. The Engram server gives us the
+    // primitives to do this right:
+    //   - POST /sessions sets a 30-min runtime lease and REFRESHES it on re-POST.
+    //   - POST /sessions/{id}/end closes a session (idempotent).
+    //   - POST /sessions {resume:true} on an ended id mints a runtime child
+    //     ("<id>:resume:N") linked via resumed_from (server capability
+    //     root_session_resume). Observations on an ended id are still accepted.
+    // So: live sessions keep their lease fresh (throttled re-POST), stale ones are
+    // swept at plugin load, deleted ones are ended, and resumed ones re-attach.
+    const runtimeIds = new Map<string, string>()
+    const lastEnsureAt = new Map<string, number>()
+
+    /** Engram-side session id for an OpenCode session (resume child if re-attached). */
+    function runtimeId(sessionId: string): string {
+      return runtimeIds.get(sessionId) ?? sessionId
+    }
+
     /**
      * Ensure a session exists in engram. Idempotent — calls POST /sessions
-     * which uses INSERT OR IGNORE. Safe to call multiple times.
+     * which upserts and refreshes the server-side runtime lease (30 min).
+     * Re-POSTs are throttled to one per 5 min per session; the lease TTL is
+     * 30 min so a live conversation never goes stale.
+     *
+     * If the row was ended by a previous sweep (conversation resumed after a
+     * restart), the server answers session_already_ended and we re-attach via
+     * resume:true, remembering the runtime id for subsequent writes.
      *
      * Silently skips sub-agent sessions (tracked in `subAgentSessions`).
      */
     async function ensureSession(sessionId: string): Promise<void> {
-      if (!sessionId || knownSessions.has(sessionId)) return
+      if (!sessionId) return
       // Do not register sub-agent sessions in Engram (issue #116).
       if (subAgentSessions.has(sessionId)) return
+      const now = Date.now()
+      const last = lastEnsureAt.get(sessionId) ?? 0
+      if (knownSessions.has(sessionId) && now - last < 5 * 60 * 1000) return
       knownSessions.add(sessionId)
-      await engramFetch("/sessions", {
+      lastEnsureAt.set(sessionId, now)
+      const res = await engramFetch("/sessions", {
         method: "POST",
         body: {
           id: sessionId,
@@ -235,6 +265,18 @@ export default Plugin.define({
           directory,
         },
       })
+      if (res?.code === "session_already_ended") {
+        const resumed = await engramFetch("/sessions", {
+          method: "POST",
+          body: {
+            id: sessionId,
+            project,
+            directory,
+            resume: true,
+          },
+        })
+        if (resumed?.id) runtimeIds.set(sessionId, resumed.id)
+      }
     }
 
     // Try to start engram server if not running
@@ -250,6 +292,37 @@ export default Plugin.define({
       } catch {
         // Binary not found or can't start — plugin will silently no-op
       }
+    }
+
+    // ─── Stale-session sweep (lifecycle fix 2026-12-03) ────────────────
+    // There is no HTTP route to list sessions (GET /sessions → 405), so the
+    // sweep reads the store read-only via bun:sqlite and closes expired-lease
+    // sessions of THIS project/directory through the supported /end endpoint
+    // (never raw UPDATEs — the server owns the schema semantics). Sessions
+    // still in use refresh their lease through ensureSession re-POSTs, so a
+    // live conversation is never swept; one paused >25 min across a daemon
+    // restart re-attaches via resume:true (see ensureSession).
+    try {
+      const { Database } = await import("bun:sqlite")
+      const dataDir = (process.env.ENGRAM_DATA_DIR ?? "").trim() || `${process.env.HOME}/.engram`
+      const db = new Database(`${dataDir}/engram.db`, { readonly: true })
+      const rows = db.query(
+        `SELECT id FROM sessions
+          WHERE ended_at IS NULL
+            AND project = ? AND directory = ?
+            AND (runtime_lease_expires_at IS NULL
+                 OR datetime(runtime_lease_expires_at) < datetime('now', '-5 minutes'))`,
+      ).all(project, directory) as { id: string }[]
+      db.close()
+      for (const row of rows) {
+        await engramFetch(`/sessions/${encodeURIComponent(row.id)}/end`, { method: "POST" })
+      }
+      if (rows.length > 0) {
+        console.error(`[engram] swept ${rows.length} stale session(s) for ${project}`)
+      }
+    } catch (err) {
+      // Store unreadable / bun:sqlite unavailable — sweep skipped, rest unaffected.
+      console.error("[engram] stale-session sweep skipped:", err)
     }
 
     // Migrate project name if it changed (one-time, idempotent)
@@ -322,6 +395,15 @@ export default Plugin.define({
             toolCounts.delete(sessionId)
             knownSessions.delete(sessionId)
             subAgentSessions.delete(sessionId)
+            // Lifecycle fix: close the Engram row too (was: JS maps only, which
+            // left ended_at NULL forever). /end is idempotent; clear the map.
+            const rid = runtimeIds.get(sessionId)
+            runtimeIds.delete(sessionId)
+            lastEnsureAt.delete(sessionId)
+            await engramFetch(`/sessions/${encodeURIComponent(sessionId)}/end`, { method: "POST" })
+            if (rid && rid !== sessionId) {
+              await engramFetch(`/sessions/${encodeURIComponent(rid)}/end`, { method: "POST" })
+            }
           }
         }
       }
@@ -359,7 +441,7 @@ export default Plugin.define({
         await engramFetch("/prompts", {
           method: "POST",
           body: {
-            session_id: sessionId,
+            session_id: runtimeId(sessionId),
             content: stripPrivateTags(truncate(finalContent, 2000)),
             project,
           },
@@ -394,7 +476,7 @@ export default Plugin.define({
           await engramFetch("/observations/passive", {
             method: "POST",
             body: {
-              session_id: sessionId,
+              session_id: runtimeId(sessionId),
               content: stripPrivateTags(text),
               project,
               source: "task-complete",

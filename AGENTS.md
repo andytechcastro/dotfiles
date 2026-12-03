@@ -435,6 +435,7 @@ vars only.
 | Model profile not found | Only `opencodego` exists since 2026-11-15; `oc --set-current opencodego` or `MODEL_PROFILE=opencodego` |
 | Unknown model key warning | `{{MODEL:xxx}}` in a template but key missing in the active profile |
 | Engram plugin dead | `engram` binary present (`yay -S engram-bin`) |
+| `mem_save`: "multiple active runtime sessions…" | Zombie `sessions` rows (expired `runtime_lease_expires_at`) — plugin `engram.ts` prevents them since 2026-12-03 (lease-refresh + boot sweep + `/end` on delete). If it recurs post-restart: no list route on HTTP → query `~/.engram/engram.db` readonly with `datetime()` and `POST /sessions/<id>/end` each. Fallback: CLI `engram save` or pass `session_id` |
 | `failed to load plugin` at boot | Not on V2 contract (`export default Plugin.define`) or stale config entry — single-file plugins are NEVER listed in the config `plugins` array |
 | Plugin/tool change has no effect | `opencode service restart` (kills local sessions — own window) — rebuild/hot-reload do not re-register hooks |
 | Auth state wrong / `opencode auth logout` hangs | Credential truth = `credential` table in `~/.local/share/opencode/opencode.db` (`auth.json` is a mirror); logout needs the credential **ID** or hangs in non-TTY |
