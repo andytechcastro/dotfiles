@@ -36,7 +36,10 @@ NOT installed (do not hallucinate): wiz, cw-ai-gateway, atlassian/Jira, tavily, 
 
 ## Agent roster (profile `opencodego` — the only one)
 - **Technical (opencode-go gateway):** `commander` (primary), subagents `PE`, `go_architect`, `python_architect`, `frontend_architect`, `qa_architect`, `security_architect`, `doc_architect`, native `explore`.
-- **Personal (opencode-go gateway, remote, shell-denied — ADR 0008, 2026-11-17):** `finanzas`/`life`/`coach` → `gemini-4-argon#medium`; `chef`/`barista`/`habitos` → `gpt-6-luna#medium|#none|#low`; `organiza` → `mimo-v2.6-flash` (bare — model exposes no variants); notes in `~/notas/<agent>/`.
+- **Personal (antigravity-acp plugin → agy consumer OAuth, remote, shell-denied — ADR 0012; re-pinned
+  2026-12-03 after agy 1.5.22 catalog change):** `finanzas`/`life`/`coach` → `gemini-pro-orchestrator-argon`;
+  `chef`/`barista`/`habitos` → `gemini-4-neon`; `organiza` → `gemini-4-hydrogen` (all bare — no `#variant`
+  on ACP pins; plugin `opencode-antigravity-acp` pinned 0.1.0); notes in `~/notas/<agent>/`.
 - `general`/`build`/`plan` disabled.
 
 ## Providers & env

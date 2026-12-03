@@ -102,18 +102,17 @@ denies.
 | Key | Model |
 |---|---|
 | `commander`, `pe`, `go_architect`, `python_architect`, `frontend_architect`, `qa_architect`, `security_architect`, `doc_architect`, `model`, `small_model`, `explore` | `opencode-go/qwen3.8-flash` |
-| `finanzas`, `life`, `coach` (sensitive/reflective) | `opencode-go/gemini-4-argon#medium` |
-| `chef` `#medium`, `barista` `#none`, `habitos` `#low` (factual) | `opencode-go/gpt-6-luna#…` |
-| `organiza` | `opencode-go/mimo-v2.6-flash` **(BARE — model exposes no variants)** |
+| `finanzas`, `life`, `coach` (sensitive/reflective) | `antigravity-acp/gemini-pro-orchestrator-argon` |
+| `chef`, `barista`, `habitos` (factual) | `antigravity-acp/gemini-4-neon` |
+| `organiza` | `antigravity-acp/gemini-4-hydrogen` |
 
-**Invariants (verified 2026-11-17, ADR 0008):**
-- All 17 keys resolve through `opencode-go`. Google API spend for agents = **$0** (one-invoice rule).
-  Measured personal workload ≈ 1,002 in / 27,394 out per turn ≈ **$0.75/month** equivalent.
+**Invariants (verified 2026-12-03, ADR 0008 + ADR 0012 + re-pin 2026-12-03):**
+- 10 keys (technical + `model`/`small_model`/`explore`) resolve through `opencode-go`; the 7 personal
+  keys resolve through **`antigravity-acp`** (agy consumer OAuth subscription — ADR 0012, all pins bare,
+  no `#variant`). Gateway $ spend = technical agents only. Personal spend rides agy quota, not per-token
+  billing. Superseded gateway-era invariants: `docs/history/gateway-personal-era-2026-11-17.md`.
 - Budget control = gateway **per-model ceilings**, published as **($/month, requests/5h)**, counted
-  over 5 h + weekly + monthly windows: qwen3.8-flash 90/16200 · gemini-4-argon 120/**2260** ·
-  gpt-6-luna **60**/16900 · claude-haiku-5-5 60/15400 · minimax-m3.1-flash 80/15500 ·
-  mimo-v2.6-flash 120/60200 · deepseek-v4.1-flash 200/86700 · qwen4-max 60/1850.
-  The luna trio shares **$60/month**; the argon trio shares **2,260 req/5h** (tightest window live).
+  over 5 h + weekly + monthly windows. Live gateway roster since 2026-12-03: qwen3.8-flash 90/16200.
 - **Overflow:** FAQ says at a Go limit you may keep using the free models; `*-free` ids are
   limited-time. "Extra Usage" credit is **OFF by default** — the hard stop is the guardrail.
 - **`#none` is a latency selector, NOT a cost lever.** Price does not vary by variant.
@@ -234,9 +233,9 @@ the others, and that is **not** failover. Real automatic failover would need a *
 | `qa_architect` | opencode-go/qwen3.8-flash | Testability, property-based, contract tests, regression | subagent |
 | `security_architect` | opencode-go/qwen3.8-flash | STRIDE, AST taint, secrets, IaC hardening | subagent |
 | `doc_architect` | opencode-go/qwen3.8-flash | Goldfish spec audit, ADRs, contracts, graphify | subagent |
-| `finanzas`/`life`/`coach` | opencode-go/gemini-4-argon#medium | Personal notes agents (`~/notas/<agent>/`), no shell | primary |
-| `chef`/`barista`/`habitos` | opencode-go/gpt-6-luna#medium/#none/#low | Personal notes agents, no shell | primary |
-| `organiza` | opencode-go/mimo-v2.6-flash (bare) | Task/organizing lookups, no shell | primary |
+| `finanzas`/`life`/`coach` | antigravity-acp/gemini-pro-orchestrator-argon | Personal notes agents (`~/notas/<agent>/`), no shell | primary |
+| `chef`/`barista`/`habitos` | antigravity-acp/gemini-4-neon | Personal notes agents, no shell | primary |
+| `organiza` | antigravity-acp/gemini-4-hydrogen | Task/organizing lookups, no shell | primary |
 | `explore` | {{MODEL:small_model}} | Fast recon (pinned for cheap mass searches) | native subagent |
 
 **Native agents policy:** `explore` active and pinned; `general`/`build`/`plan` **disabled** —
@@ -440,8 +439,9 @@ vars only.
 | Plugin/tool change has no effect | `opencode service restart` (kills local sessions — own window) — rebuild/hot-reload do not re-register hooks |
 | Auth state wrong / `opencode auth logout` hangs | Credential truth = `credential` table in `~/.local/share/opencode/opencode.db` (`auth.json` is a mirror); logout needs the credential **ID** or hangs in non-TTY |
 | Env-var diagnostic flag ignored | systemd service carries no ad-hoc env — reproduce on isolated `opencode serve --port` with the var exported |
-| Personal agent hits a gateway ceiling (429) | Check **console** allowance counters; locally count requests per model from `session_message` (`cost` reads 0). No automatic fallback — the turn dies; moving to a `*-free` model is MANUAL |
-| Session dies at FIRST turn with `provider.no-route` | Bad/unsupported `#variant` (builder does not validate). `mimo-v2.6-flash` must stay bare for `organiza`. Fix, rebuild, verify via `session_message.data.model` |
+| Agent hits a gateway ceiling (429) | Check **console** allowance counters; locally count requests per model from `session_message` (`cost` reads 0). No automatic fallback — the turn dies; moving to a `*-free` model is MANUAL. (Gateway = technical agents only since ADR 0012; personal overflow rides agy quota) |
+| Session dies at FIRST turn with `provider.no-route` | Bad/unsupported `#variant` (builder does not validate). `antigravity-acp/*` pins stay bare — no `#variant`. Fix, rebuild, verify via `session_message.data.model` |
+| Personal agent footer shows the account-default model (e.g. `qwen3.8-flash`) | **Ghost pin**: an agy upgrade dropped the pinned model from its ACP catalog → silent availability degradation to account default. Compare `opencode models` against `model:` in `agent/*.md`; re-pin, rebuild, owner-side restart; certify headless `opencode run --agent X` footers. **Gate: re-run this after EVERY agy upgrade** (measured 2026-12-03: agy 1.5.22 ghosted `gemini-4-argon`, ADR 0012 addendum) |
 | HTTP 400 "hosted outside Europe and the United States…" / `#training` 400 | Workspace privacy control **WORKING**. Do not switch to Global (tested + revoked). Pick an EU/US non-training model |
 | Agent silently uses the account default | `model:` came back null/empty — missing profile key (literal left in agent) or `model: #medium` (YAML comment). Check compiled frontmatter + `session_message.data.model` |
 | `model:` truncated at `#` | Space before `#` → YAML comment. Attach with NO space: `model: x#medium` |
